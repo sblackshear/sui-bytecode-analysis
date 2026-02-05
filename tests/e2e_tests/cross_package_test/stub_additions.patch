@@ -1,0 +1,18 @@
+--- vault.move.orig
++++ vault.move
+@@ -17,8 +17,12 @@
+     // ADD YOUR TESTS BELOW
+     // ══════════════════════════════════════════════════════════════════
+
++    /// Test-only helper to create a vault with a custom secret.
++    /// This exposes the private create_vault function for testing.
++    #[test_only]
++    public fun create_vault_for_testing(secret: u64): Vault {
++        create_vault(secret)
++    }
+-    // Test functions should be named with 'test_' prefix
+-    // Example:
+-    // fun test_example() {
+-    //     // Your test code here
+-    // }
+ }

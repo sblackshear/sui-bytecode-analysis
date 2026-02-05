@@ -1,0 +1,27 @@
+--- counter.move.orig
++++ counter.move
+@@ -17,4 +17,22 @@
+     // ADD YOUR TESTS BELOW
+     // ══════════════════════════════════════════════════════════════════
+
++    /// Helper to call the private create_counter function.
++    #[test_only]
++    fun call_create_counter(): Counter {
++        create_counter()
++    }
++
++    #[test]
++    fun test_private_function_returns_42() {
++        // This test calls a private function via bytecode merging
++        let counter = call_create_counter();
++        assert!(get_value(&counter) == 42, 0);
++    }
++
++    #[test]
++    fun test_increment_works() {
++        // This test verifies increment functionality
++        let mut counter = call_create_counter();
++        increment(&mut counter);
++        assert!(get_value(&counter) == 43, 1);
++    }
+ }

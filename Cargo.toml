@@ -1,0 +1,63 @@
+[workspace]
+
+[package]
+name = "sui-bytecode-analysis"
+version = "0.1.0"
+edition = "2024"
+authors = ["Mysten Labs <eng@mystenlabs.com>"]
+license = "Apache-2.0"
+publish = true
+description = "Run Move unit tests against compiled bytecode"
+repository = "https://github.com/MystenLabs/sui"
+
+[[bin]]
+name = "sui-bytecode-analysis"
+path = "src/main.rs"
+
+[[bin]]
+name = "corpus-stub-generator"
+path = "src/bin/corpus-stub-generator.rs"
+
+[[bin]]
+name = "analyze-key-params"
+path = "src/bin/analyze-key-params.rs"
+
+[[bin]]
+name = "analyze-upgradecap-calls"
+path = "src/bin/analyze-upgradecap-calls.rs"
+
+[dependencies]
+# CLI
+clap = "4.5"
+anyhow = "1.0"
+
+# Sui infrastructure
+sui-move-build = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+sui-types = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+
+# Move infrastructure
+move-binary-format = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-bytecode-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-core-types = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-compiler = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-unit-test = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e", features = ["tracing"] }
+move-vm-test-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-symbol-pool = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-coverage = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-command-line-common = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+
+# Utilities
+num_cpus = "1.16"
+walkdir = "2.5"
+bcs = "0.1"
+regex = "1.11"
+indoc = "2.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+chrono = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+csv = "1.3"
+
+[dev-dependencies]
+tempfile = "3.14"
