@@ -26,6 +26,10 @@ path = "src/bin/analyze-key-params.rs"
 name = "analyze-upgradecap-calls"
 path = "src/bin/analyze-upgradecap-calls.rs"
 
+[[bin]]
+name = "validate-call-graphs"
+path = "src/bin/validate-call-graphs.rs"
+
 [dependencies]
 # CLI
 clap = "4.5"
@@ -49,6 +53,9 @@ move-model-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda01
 
 # Graph
 petgraph = "0.5.1"
+
+# Parallelism
+rayon = "1.10"
 
 # Utilities
 num_cpus = "1.16"
