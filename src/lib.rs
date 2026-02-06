@@ -15,6 +15,7 @@
 //! 3. Use `BytecodeTestRunner` to execute tests against the original bytecode
 
 pub mod bytecode_merger;
+pub mod call_graph;
 pub mod runner;
 pub mod stub_generator;
 

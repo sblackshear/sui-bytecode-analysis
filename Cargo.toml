@@ -45,6 +45,10 @@ move-vm-test-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "c22
 move-symbol-pool = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
 move-coverage = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
 move-command-line-common = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-model-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+
+# Graph
+petgraph = "0.5.1"
 
 # Utilities
 num_cpus = "1.16"
