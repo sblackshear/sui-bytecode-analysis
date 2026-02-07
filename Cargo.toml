@@ -19,20 +19,8 @@ name = "corpus-stub-generator"
 path = "src/bin/corpus-stub-generator.rs"
 
 [[bin]]
-name = "analyze-key-params"
-path = "src/bin/analyze-key-params.rs"
-
-[[bin]]
-name = "analyze-upgradecap-calls"
-path = "src/bin/analyze-upgradecap-calls.rs"
-
-[[bin]]
-name = "validate-call-graphs"
-path = "src/bin/validate-call-graphs.rs"
-
-[[bin]]
-name = "run-dataflow-analyses"
-path = "src/bin/run-dataflow-analyses.rs"
+name = "validate-corpus"
+path = "src/bin/validate-corpus.rs"
 
 [dependencies]
 # CLI

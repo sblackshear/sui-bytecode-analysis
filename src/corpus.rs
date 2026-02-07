@@ -1,0 +1,96 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared infrastructure for walking the mainnet bytecode corpus.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result};
+use move_binary_format::CompiledModule;
+
+/// A discovered package directory in the corpus.
+pub struct PackageDir {
+    /// Full 0x-prefixed, 64-hex-char package ID.
+    pub package_id: String,
+    /// Path to the package directory.
+    pub path: PathBuf,
+}
+
+/// Discover all packages under `dataset_path`, optionally filtered by ID prefix.
+///
+/// The dataset is laid out as `dataset_path/0xPP/REMAINING/bytecode_modules/*.mv`
+/// where `PP` is a two-hex-char prefix and `REMAINING` is the rest of the address.
+pub fn discover_packages(dataset_path: &Path, filter: Option<&str>) -> Result<Vec<PackageDir>> {
+    let mut packages = Vec::new();
+
+    let mut prefix_dirs: Vec<_> = fs::read_dir(dataset_path)
+        .with_context(|| format!("cannot read dataset dir: {}", dataset_path.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .collect();
+    prefix_dirs.sort_by_key(|e| e.file_name());
+
+    for prefix_entry in prefix_dirs {
+        let prefix_name = prefix_entry.file_name();
+        let prefix_str = prefix_name.to_string_lossy();
+
+        let mut pkg_dirs: Vec<_> = fs::read_dir(prefix_entry.path())
+            .with_context(|| {
+                format!("cannot read prefix dir: {}", prefix_entry.path().display())
+            })?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        pkg_dirs.sort_by_key(|e| e.file_name());
+
+        for pkg_entry in pkg_dirs {
+            let dir_name = pkg_entry.file_name();
+            let dir_str = dir_name.to_string_lossy();
+
+            // Reconstruct full package ID: "0x" + prefix (without "0x") + dir_name
+            let prefix_hex = prefix_str.strip_prefix("0x").unwrap_or(&prefix_str);
+            let package_id = format!("0x{prefix_hex}{dir_str}");
+
+            if let Some(f) = filter {
+                if !package_id.starts_with(f) {
+                    continue;
+                }
+            }
+
+            packages.push(PackageDir {
+                package_id,
+                path: pkg_entry.path(),
+            });
+        }
+    }
+
+    Ok(packages)
+}
+
+/// Load all `.mv` compiled modules from a `bytecode_modules/` directory.
+pub fn load_modules(bytecode_dir: &Path) -> Result<Vec<CompiledModule>> {
+    let mut entries: Vec<_> = fs::read_dir(bytecode_dir)
+        .with_context(|| format!("cannot read bytecode dir: {}", bytecode_dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .map(|ext| ext == "mv")
+                .unwrap_or(false)
+        })
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut modules = Vec::new();
+    for entry in entries {
+        let bytes = fs::read(entry.path())
+            .with_context(|| format!("cannot read module: {}", entry.path().display()))?;
+        let module = CompiledModule::deserialize_with_defaults(&bytes)
+            .with_context(|| format!("cannot deserialize: {}", entry.path().display()))?;
+        modules.push(module);
+    }
+    Ok(modules)
+}
