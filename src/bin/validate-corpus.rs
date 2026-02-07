@@ -1,0 +1,467 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unified corpus validation binary that runs call-graph extraction and/or
+//! dataflow analyses on mainnet packages.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use move_binary_format::CompiledModule;
+use move_model_2::{compiled_model::Model, model::ModelConfig};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sui_bytecode_analysis::{
+    call_graph::CallGraph,
+    corpus::{PackageDir, discover_packages, load_modules},
+    dataflow::analyses::{liveness, reaching_defs},
+};
+
+#[derive(Parser)]
+#[command(name = "validate-corpus")]
+#[command(about = "Run call-graph and/or dataflow analyses on mainnet packages")]
+struct Cli {
+    /// Path to the dataset directory containing prefix subdirs (0x00..0xff).
+    #[arg(
+        long,
+        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used"
+    )]
+    dataset_path: PathBuf,
+
+    /// Comma-separated list of analyses to run.
+    /// Valid values: call-graphs, dataflow. Default: all.
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string()])]
+    analyses: Vec<String>,
+
+    /// Write generated call graphs as `call_graph_generated.json` (only with call-graphs).
+    #[arg(long)]
+    generate: bool,
+
+    /// Alternate output directory for generated files (used with --generate).
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+
+    /// Process only packages whose ID starts with this prefix (e.g., "0x00").
+    #[arg(long)]
+    filter: Option<String>,
+}
+
+// ── Call-graph serde types ──────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct PackageCallGraph {
+    package_id: String,
+    module_call_graphs: Vec<ModuleCallGraph>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct ModuleCallGraph {
+    module_name: String,
+    call_graph: BTreeMap<String, Vec<String>>,
+}
+
+// ── Call-graph analysis ─────────────────────────────────────────────────────
+
+enum CallGraphResult {
+    Pass,
+    Fail(Vec<String>),
+    Generated(usize),
+    NoReference,
+}
+
+fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, CallGraph)> {
+    let address_map = BTreeMap::new();
+    let config = ModelConfig {
+        allow_missing_dependencies: true,
+    };
+    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+
+    let mut module_graphs: Vec<ModuleCallGraph> = Vec::new();
+    let mut package_id_str = None;
+
+    for module in model.modules() {
+        let module_id = module.id();
+        let module_name = module.name().as_str().to_owned();
+
+        if package_id_str.is_none() {
+            package_id_str =
+                Some(format!("0x{}", module_id.address.to_canonical_string(false)));
+        }
+
+        let mut call_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for function in module.functions() {
+            let fn_name = function.name().as_str().to_owned();
+            let mut callees: Vec<String> = function
+                .calls()
+                .iter()
+                .map(|(callee_mod_id, callee_fn_name)| {
+                    format!(
+                        "0x{}::{}::{}",
+                        callee_mod_id.address.to_canonical_string(false),
+                        callee_mod_id.name.as_str(),
+                        callee_fn_name.as_str(),
+                    )
+                })
+                .collect();
+            callees.sort();
+            call_map.insert(fn_name, callees);
+        }
+
+        module_graphs.push(ModuleCallGraph {
+            module_name,
+            call_graph: call_map,
+        });
+    }
+
+    module_graphs.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+
+    let pkg_id = package_id_str.unwrap_or_default();
+    let call_graph = CallGraph::from_model(&model);
+
+    Ok((
+        PackageCallGraph {
+            package_id: pkg_id,
+            module_call_graphs: module_graphs,
+        },
+        call_graph,
+    ))
+}
+
+fn compare_call_graphs(expected: &PackageCallGraph, actual: &PackageCallGraph) -> Vec<String> {
+    let mut diffs = Vec::new();
+
+    if expected.package_id != actual.package_id {
+        diffs.push(format!(
+            "package_id mismatch: expected={}, actual={}",
+            expected.package_id, actual.package_id
+        ));
+    }
+
+    let expected_modules: BTreeMap<&str, &ModuleCallGraph> = expected
+        .module_call_graphs
+        .iter()
+        .map(|m| (m.module_name.as_str(), m))
+        .collect();
+    let actual_modules: BTreeMap<&str, &ModuleCallGraph> = actual
+        .module_call_graphs
+        .iter()
+        .map(|m| (m.module_name.as_str(), m))
+        .collect();
+
+    for name in expected_modules.keys() {
+        if !actual_modules.contains_key(name) {
+            diffs.push(format!("module '{name}' missing from actual"));
+        }
+    }
+    for name in actual_modules.keys() {
+        if !expected_modules.contains_key(name) {
+            diffs.push(format!("module '{name}' unexpected in actual"));
+        }
+    }
+
+    for (name, exp_mod) in &expected_modules {
+        let Some(act_mod) = actual_modules.get(name) else {
+            continue;
+        };
+        for (fn_name, exp_callees) in &exp_mod.call_graph {
+            match act_mod.call_graph.get(fn_name) {
+                None => {
+                    diffs.push(format!(
+                        "module '{name}': function '{fn_name}' missing from actual"
+                    ));
+                }
+                Some(act_callees) => {
+                    if exp_callees != act_callees {
+                        diffs.push(format!(
+                            "module '{name}': function '{fn_name}' callees differ:\n  expected: {exp_callees:?}\n  actual:   {act_callees:?}",
+                        ));
+                    }
+                }
+            }
+        }
+        for fn_name in act_mod.call_graph.keys() {
+            if !exp_mod.call_graph.contains_key(fn_name) {
+                diffs.push(format!(
+                    "module '{name}': function '{fn_name}' unexpected in actual"
+                ));
+            }
+        }
+    }
+
+    diffs
+}
+
+fn run_call_graphs(
+    pkg: &PackageDir,
+    modules: &[CompiledModule],
+    generate: bool,
+    output_dir: Option<&Path>,
+) -> Result<CallGraphResult> {
+    let (mut actual, _call_graph) = extract_call_graph(modules)?;
+
+    // Override with the canonical package ID from directory structure.
+    actual.package_id = pkg.package_id.clone();
+
+    if generate {
+        let json = serde_json::to_string_pretty(&actual)?;
+        let bytes = json.len();
+        let out_dir = output_dir.unwrap_or(&pkg.path);
+        let out_path = out_dir.join("call_graph_generated.json");
+        if output_dir.is_some() {
+            fs::create_dir_all(out_dir)?;
+        }
+        fs::write(&out_path, &json)?;
+        return Ok(CallGraphResult::Generated(bytes));
+    }
+
+    let reference_path = pkg.path.join("call_graph.json");
+    if !reference_path.exists() {
+        return Ok(CallGraphResult::NoReference);
+    }
+
+    let reference_json = fs::read_to_string(&reference_path)
+        .with_context(|| format!("cannot read {}", reference_path.display()))?;
+    let expected: PackageCallGraph = serde_json::from_str(&reference_json)
+        .with_context(|| format!("cannot parse {}", reference_path.display()))?;
+
+    let diffs = compare_call_graphs(&expected, &actual);
+    if diffs.is_empty() {
+        Ok(CallGraphResult::Pass)
+    } else {
+        Ok(CallGraphResult::Fail(diffs))
+    }
+}
+
+// ── Dataflow analysis ───────────────────────────────────────────────────────
+
+struct DataflowStats {
+    modules: usize,
+    functions: usize,
+    functions_with_body: usize,
+    total_blocks: usize,
+}
+
+fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
+    let address_map = BTreeMap::new();
+    let config = ModelConfig {
+        allow_missing_dependencies: true,
+    };
+    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+
+    let stackless = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        move_stackless_bytecode_2::from_model(&model, false)
+    })) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(e),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<String>()
+                .map(|s| s.as_str())
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            bail!("translator panicked: {msg}");
+        }
+    };
+
+    let mut stats = DataflowStats {
+        modules: 0,
+        functions: 0,
+        functions_with_body: 0,
+        total_blocks: 0,
+    };
+
+    for package in &stackless.packages {
+        for (_module_name, module) in &package.modules {
+            stats.modules += 1;
+            for (_func_name, func) in &module.functions {
+                stats.functions += 1;
+
+                if func.basic_blocks.is_empty() {
+                    continue;
+                }
+                stats.functions_with_body += 1;
+                stats.total_blocks += func.basic_blocks.len();
+
+                let _liveness_result = liveness::analyze(func);
+
+                let num_locals = reaching_defs::count_locals(func);
+                let _reaching_result = reaching_defs::analyze(func, num_locals);
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+// ── Main ────────────────────────────────────────────────────────────────────
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let run_call_graph_analysis = cli.analyses.iter().any(|a| a == "call-graphs");
+    let run_dataflow_analysis = cli.analyses.iter().any(|a| a == "dataflow");
+
+    for a in &cli.analyses {
+        if a != "call-graphs" && a != "dataflow" {
+            bail!("unknown analysis: '{a}'. Valid values: call-graphs, dataflow");
+        }
+    }
+
+    if cli.generate && !run_call_graph_analysis {
+        bail!("--generate requires --analyses call-graphs");
+    }
+
+    if !cli.dataset_path.exists() {
+        bail!(
+            "dataset path does not exist: {}\nDownload the mainnet packages dataset first.",
+            cli.dataset_path.display()
+        );
+    }
+
+    let packages = discover_packages(&cli.dataset_path, cli.filter.as_deref())?;
+    if packages.is_empty() {
+        bail!("no packages found in {}", cli.dataset_path.display());
+    }
+
+    eprintln!(
+        "Processing {} packages (analyses: {})...",
+        packages.len(),
+        cli.analyses.join(", ")
+    );
+
+    // Call-graph counters.
+    let cg_pass = AtomicUsize::new(0);
+    let cg_fail = AtomicUsize::new(0);
+    let cg_error = AtomicUsize::new(0);
+    let cg_generated_bytes = AtomicUsize::new(0);
+
+    // Dataflow counters.
+    let df_pass = AtomicUsize::new(0);
+    let df_error = AtomicUsize::new(0);
+    let df_modules = AtomicUsize::new(0);
+    let df_functions = AtomicUsize::new(0);
+    let df_functions_with_body = AtomicUsize::new(0);
+    let df_blocks = AtomicUsize::new(0);
+
+    let generate = cli.generate;
+    let output_dir = cli.output_dir.as_deref();
+
+    packages.par_iter().for_each(|pkg| {
+        let bytecode_dir = pkg.path.join("bytecode_modules");
+        if !bytecode_dir.exists() {
+            return;
+        }
+
+        let modules = match load_modules(&bytecode_dir) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("ERROR {}: {e:#}", pkg.package_id);
+                if run_call_graph_analysis {
+                    cg_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_dataflow_analysis {
+                    df_error.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+        };
+        if modules.is_empty() {
+            return;
+        }
+
+        // Call-graph analysis.
+        if run_call_graph_analysis {
+            match run_call_graphs(pkg, &modules, generate, output_dir) {
+                Ok(CallGraphResult::Pass | CallGraphResult::NoReference) => {
+                    cg_pass.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(CallGraphResult::Fail(diffs)) => {
+                    cg_fail.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "FAIL [call-graphs] {}: {} differences",
+                        pkg.package_id,
+                        diffs.len()
+                    );
+                    for diff in &diffs {
+                        eprintln!("  {diff}");
+                    }
+                }
+                Ok(CallGraphResult::Generated(bytes)) => {
+                    cg_pass.fetch_add(1, Ordering::Relaxed);
+                    cg_generated_bytes.fetch_add(bytes, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    cg_error.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("ERROR [call-graphs] {}: {e:#}", pkg.package_id);
+                }
+            }
+        }
+
+        // Dataflow analysis.
+        if run_dataflow_analysis {
+            match run_dataflow(&modules) {
+                Ok(stats) => {
+                    df_pass.fetch_add(1, Ordering::Relaxed);
+                    df_modules.fetch_add(stats.modules, Ordering::Relaxed);
+                    df_functions.fetch_add(stats.functions, Ordering::Relaxed);
+                    df_functions_with_body
+                        .fetch_add(stats.functions_with_body, Ordering::Relaxed);
+                    df_blocks.fetch_add(stats.total_blocks, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    df_error.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("ERROR [dataflow] {}: {e:#}", pkg.package_id);
+                }
+            }
+        }
+    });
+
+    eprintln!();
+
+    let mut has_failures = false;
+
+    if run_call_graph_analysis {
+        let pass = cg_pass.load(Ordering::Relaxed);
+        let fail = cg_fail.load(Ordering::Relaxed);
+        let errors = cg_error.load(Ordering::Relaxed);
+        eprintln!("[call-graphs] {pass} passed, {fail} failed, {errors} errors");
+        if generate {
+            eprintln!(
+                "[call-graphs] generated bytes: {}",
+                cg_generated_bytes.load(Ordering::Relaxed)
+            );
+        }
+        if fail > 0 || errors > 0 {
+            has_failures = true;
+        }
+    }
+
+    if run_dataflow_analysis {
+        let pass = df_pass.load(Ordering::Relaxed);
+        let errors = df_error.load(Ordering::Relaxed);
+        let mods = df_modules.load(Ordering::Relaxed);
+        let funcs = df_functions.load(Ordering::Relaxed);
+        let funcs_body = df_functions_with_body.load(Ordering::Relaxed);
+        let blocks = df_blocks.load(Ordering::Relaxed);
+        eprintln!("[dataflow] {pass} passed, {errors} errors");
+        eprintln!(
+            "[dataflow] analyzed: {mods} modules, {funcs} functions ({funcs_body} with bodies), {blocks} basic blocks"
+        );
+        if errors > 0 {
+            has_failures = true;
+        }
+    }
+
+    if has_failures {
+        bail!("some analyses had failures or errors (see above)");
+    }
+
+    Ok(())
+}
