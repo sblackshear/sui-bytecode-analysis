@@ -27,9 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use petgraph::{
+    Direction,
     graph::{DiGraph, NodeIndex},
     visit::EdgeRef,
-    Direction,
 };
 
 use move_model_2::{model::Model, normalized::QualifiedMemberId, source_kind::SourceKind};
@@ -248,7 +248,11 @@ impl CallGraph {
         &self,
         func: &FunctionId,
     ) -> impl Iterator<Item = FunctionId> + use<'_> {
-        TransitiveIter::new(&self.graph, self.node_map.get(func).copied(), Direction::Outgoing)
+        TransitiveIter::new(
+            &self.graph,
+            self.node_map.get(func).copied(),
+            Direction::Outgoing,
+        )
     }
 
     /// Iterate over transitive callers (all functions that can reach func).
@@ -259,7 +263,11 @@ impl CallGraph {
         &self,
         func: &FunctionId,
     ) -> impl Iterator<Item = FunctionId> + use<'_> {
-        TransitiveIter::new(&self.graph, self.node_map.get(func).copied(), Direction::Incoming)
+        TransitiveIter::new(
+            &self.graph,
+            self.node_map.get(func).copied(),
+            Direction::Incoming,
+        )
     }
 }
 
@@ -317,47 +325,50 @@ impl Iterator for TransitiveIter<'_> {
     }
 }
 
+/// Construct a call graph from explicit node/edge lists (for testing).
+#[cfg(test)]
+pub(crate) fn from_test_data(
+    nodes: &[FunctionId],
+    edges: &[(FunctionId, FunctionId)],
+) -> CallGraph {
+    let mut graph = DiGraph::new();
+    let mut node_map = BTreeMap::new();
+
+    for &node in nodes {
+        let idx = graph.add_node(node);
+        node_map.insert(node, idx);
+    }
+
+    for (from, to) in edges {
+        if let (Some(&from_idx), Some(&to_idx)) = (node_map.get(from), node_map.get(to)) {
+            graph.add_edge(from_idx, to_idx, ());
+        }
+    }
+
+    CallGraph { graph, node_map }
+}
+
+/// Create a `FunctionId` with `AccountAddress::ZERO` (for testing).
+#[cfg(test)]
+pub(crate) fn make_test_func_id(module: &str, func: &str) -> FunctionId {
+    use move_core_types::account_address::AccountAddress;
+    use move_model_2::normalized::ModuleId;
+    use move_symbol_pool::Symbol;
+
+    let module_id = ModuleId {
+        address: AccountAddress::ZERO,
+        name: Symbol::from(module),
+    };
+    (module_id, Symbol::from(func))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Helper to create a simple test graph manually
-    fn create_test_graph(
-        nodes: &[FunctionId],
-        edges: &[(FunctionId, FunctionId)],
-    ) -> CallGraph {
-        let mut graph = DiGraph::new();
-        let mut node_map = BTreeMap::new();
-
-        for &node in nodes {
-            let idx = graph.add_node(node);
-            node_map.insert(node, idx);
-        }
-
-        for (from, to) in edges {
-            if let (Some(&from_idx), Some(&to_idx)) = (node_map.get(from), node_map.get(to)) {
-                graph.add_edge(from_idx, to_idx, ());
-            }
-        }
-
-        CallGraph { graph, node_map }
-    }
-
-    fn make_func_id(module: &str, func: &str) -> FunctionId {
-        use move_core_types::account_address::AccountAddress;
-        use move_model_2::normalized::ModuleId;
-        use move_symbol_pool::Symbol;
-
-        let module_id = ModuleId {
-            address: AccountAddress::ZERO,
-            name: Symbol::from(module),
-        };
-        (module_id, Symbol::from(func))
-    }
-
     #[test]
     fn test_empty_graph() {
-        let graph = create_test_graph(&[], &[]);
+        let graph = from_test_data(&[], &[]);
         assert_eq!(graph.function_count(), 0);
         assert_eq!(graph.edge_count(), 0);
         assert_eq!(graph.functions().count(), 0);
@@ -365,8 +376,8 @@ mod tests {
 
     #[test]
     fn test_single_function() {
-        let f = make_func_id("test", "foo");
-        let graph = create_test_graph(&[f], &[]);
+        let f = make_test_func_id("test", "foo");
+        let graph = from_test_data(&[f], &[]);
 
         assert_eq!(graph.function_count(), 1);
         assert!(graph.contains(&f));
@@ -377,8 +388,8 @@ mod tests {
 
     #[test]
     fn test_direct_recursion() {
-        let f = make_func_id("test", "recursive");
-        let graph = create_test_graph(&[f], &[(f, f)]);
+        let f = make_test_func_id("test", "recursive");
+        let graph = from_test_data(&[f], &[(f, f)]);
 
         assert!(graph.is_recursive(&f));
 
@@ -389,9 +400,9 @@ mod tests {
 
     #[test]
     fn test_mutual_recursion() {
-        let a = make_func_id("test", "a");
-        let b = make_func_id("test", "b");
-        let graph = create_test_graph(&[a, b], &[(a, b), (b, a)]);
+        let a = make_test_func_id("test", "a");
+        let b = make_test_func_id("test", "b");
+        let graph = from_test_data(&[a, b], &[(a, b), (b, a)]);
 
         assert!(graph.is_recursive(&a));
         assert!(graph.is_recursive(&b));
@@ -405,10 +416,10 @@ mod tests {
     #[test]
     fn test_linear_chain() {
         // a -> b -> c
-        let a = make_func_id("test", "a");
-        let b = make_func_id("test", "b");
-        let c = make_func_id("test", "c");
-        let graph = create_test_graph(&[a, b, c], &[(a, b), (b, c)]);
+        let a = make_test_func_id("test", "a");
+        let b = make_test_func_id("test", "b");
+        let c = make_test_func_id("test", "c");
+        let graph = from_test_data(&[a, b, c], &[(a, b), (b, c)]);
 
         assert!(!graph.is_recursive(&a));
         assert!(!graph.is_recursive(&b));
@@ -444,11 +455,11 @@ mod tests {
     fn test_transitive_callees() {
         // a -> b -> c
         //      |-> d
-        let a = make_func_id("test", "a");
-        let b = make_func_id("test", "b");
-        let c = make_func_id("test", "c");
-        let d = make_func_id("test", "d");
-        let graph = create_test_graph(&[a, b, c, d], &[(a, b), (b, c), (b, d)]);
+        let a = make_test_func_id("test", "a");
+        let b = make_test_func_id("test", "b");
+        let c = make_test_func_id("test", "c");
+        let d = make_test_func_id("test", "d");
+        let graph = from_test_data(&[a, b, c, d], &[(a, b), (b, c), (b, d)]);
 
         let callees: BTreeSet<_> = graph.transitive_callees(&a).collect();
         assert_eq!(callees.len(), 3);
@@ -461,10 +472,10 @@ mod tests {
     fn test_transitive_callers() {
         // a -> c
         // b -> c
-        let a = make_func_id("test", "a");
-        let b = make_func_id("test", "b");
-        let c = make_func_id("test", "c");
-        let graph = create_test_graph(&[a, b, c], &[(a, c), (b, c)]);
+        let a = make_test_func_id("test", "a");
+        let b = make_test_func_id("test", "b");
+        let c = make_test_func_id("test", "c");
+        let graph = from_test_data(&[a, b, c], &[(a, c), (b, c)]);
 
         let callers: BTreeSet<_> = graph.transitive_callers(&c).collect();
         assert_eq!(callers.len(), 2);
@@ -477,11 +488,11 @@ mod tests {
         // a -> b
         // a -> c
         // d -> b
-        let a = make_func_id("test", "a");
-        let b = make_func_id("test", "b");
-        let c = make_func_id("test", "c");
-        let d = make_func_id("test", "d");
-        let graph = create_test_graph(&[a, b, c, d], &[(a, b), (a, c), (d, b)]);
+        let a = make_test_func_id("test", "a");
+        let b = make_test_func_id("test", "b");
+        let c = make_test_func_id("test", "c");
+        let d = make_test_func_id("test", "d");
+        let graph = from_test_data(&[a, b, c, d], &[(a, b), (a, c), (d, b)]);
 
         let a_callees: BTreeSet<_> = graph.callees(&a).unwrap().collect();
         assert_eq!(a_callees.len(), 2);
