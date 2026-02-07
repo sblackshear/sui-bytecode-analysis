@@ -1,0 +1,15 @@
+---
+source: tests/dataflow_tests.rs
+expression: format_liveness(func)
+---
+Function: double
+  LBL_0:
+    live: [0]
+      reg_0 : u64 = Copy(lcl_0)
+    live: [0]
+      reg_1 : u64 = Move(lcl_0)
+    live: []
+      reg_2 : u64 = Call 0x0::calls::add(reg_0 : u64, reg_1 : u64)
+    live: []
+      Return(reg_2 : u64)
+    live: []

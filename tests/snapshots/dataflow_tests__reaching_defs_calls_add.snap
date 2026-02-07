@@ -1,0 +1,15 @@
+---
+source: tests/dataflow_tests.rs
+expression: format_reaching_defs(func)
+---
+Function: add
+  LBL_0:
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}}
+      reg_0 : u64 = Move(lcl_0)
+    defs: {lcl_1: {entry:1}}
+      reg_1 : u64 = Move(lcl_1)
+    defs: {}
+      reg_2 : u64 = Add(reg_0 : u64, reg_1 : u64)
+    defs: {}
+      Return(reg_2 : u64)
+    defs: {}

@@ -16,6 +16,7 @@
 
 pub mod bytecode_merger;
 pub mod call_graph;
+pub mod dataflow;
 pub mod runner;
 pub mod stub_generator;
 

@@ -1,0 +1,35 @@
+---
+source: tests/dataflow_tests.rs
+expression: format_reaching_defs(func)
+---
+Function: max
+  LBL_0:
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+      reg_0 : u64 = Copy(lcl_0)
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+      reg_1 : u64 = Copy(lcl_1)
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+      reg_2 : bool = GreaterThan(reg_0 : u64, reg_1 : u64)
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+      JumpIf(reg_2 : bool, LBL_4, LBL_7)
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+  LBL_4:
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+      reg_3 : u64 = Move(lcl_0)
+    defs: {lcl_1: {entry:1}, lcl_2: {entry:2}}
+      lcl_2 = reg_3 : u64
+    defs: {lcl_1: {entry:1}, lcl_2: {0:1}}
+      Jump(LBL_9)
+    defs: {lcl_1: {entry:1}, lcl_2: {0:1}}
+  LBL_7:
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {entry:2}}
+      reg_4 : u64 = Move(lcl_1)
+    defs: {lcl_0: {entry:0}, lcl_2: {entry:2}}
+      lcl_2 = reg_4 : u64
+    defs: {lcl_0: {entry:0}, lcl_2: {0:1}}
+  LBL_9:
+    defs: {lcl_1: {entry:1}, lcl_2: {4:1}}
+      reg_5 : u64 = Move(lcl_2)
+    defs: {lcl_1: {entry:1}}
+      Return(reg_5 : u64)
+    defs: {lcl_1: {entry:1}}

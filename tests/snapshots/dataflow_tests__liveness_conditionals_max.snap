@@ -1,0 +1,35 @@
+---
+source: tests/dataflow_tests.rs
+expression: format_liveness(func)
+---
+Function: max
+  LBL_0:
+    live: [0, 1]
+      reg_0 : u64 = Copy(lcl_0)
+    live: [0, 1]
+      reg_1 : u64 = Copy(lcl_1)
+    live: [0, 1]
+      reg_2 : bool = GreaterThan(reg_0 : u64, reg_1 : u64)
+    live: [0, 1]
+      JumpIf(reg_2 : bool, LBL_4, LBL_7)
+    live: [0, 1]
+  LBL_4:
+    live: [0]
+      reg_3 : u64 = Move(lcl_0)
+    live: []
+      lcl_2 = reg_3 : u64
+    live: [2]
+      Jump(LBL_9)
+    live: [2]
+  LBL_7:
+    live: [1]
+      reg_4 : u64 = Move(lcl_1)
+    live: []
+      lcl_2 = reg_4 : u64
+    live: []
+  LBL_9:
+    live: [2]
+      reg_5 : u64 = Move(lcl_2)
+    live: []
+      Return(reg_5 : u64)
+    live: []

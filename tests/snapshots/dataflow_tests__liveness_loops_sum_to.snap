@@ -1,0 +1,55 @@
+---
+source: tests/dataflow_tests.rs
+expression: format_liveness(func)
+---
+Function: sum_to
+  LBL_0:
+    live: []
+      reg_0 : u64 = Immediate(0u64)
+    live: []
+      lcl_1 = reg_0 : u64
+    live: []
+      reg_1 : u64 = Immediate(0u64)
+    live: []
+      lcl_2 = reg_1 : u64
+    live: []
+  LBL_4:
+    live: [0, 1, 2]
+      reg_2 : u64 = Copy(lcl_1)
+    live: [0, 1, 2]
+      reg_3 : u64 = Copy(lcl_0)
+    live: [0, 1, 2]
+      reg_4 : bool = LessThan(reg_2 : u64, reg_3 : u64)
+    live: [0, 1, 2]
+      JumpIf(reg_4 : bool, LBL_8, LBL_18)
+    live: [0, 1, 2]
+  LBL_8:
+    live: [0, 1, 2]
+      Jump(LBL_9)
+    live: [0, 1, 2]
+  LBL_9:
+    live: [0, 1, 2]
+      reg_5 : u64 = Move(lcl_2)
+    live: [0, 1]
+      reg_6 : u64 = Copy(lcl_1)
+    live: [0, 1]
+      reg_7 : u64 = Add(reg_5 : u64, reg_6 : u64)
+    live: [0, 1]
+      lcl_2 = reg_7 : u64
+    live: [0, 1, 2]
+      reg_8 : u64 = Move(lcl_1)
+    live: [0, 2]
+      reg_9 : u64 = Immediate(1u64)
+    live: [0, 2]
+      reg_10 : u64 = Add(reg_8 : u64, reg_9 : u64)
+    live: [0, 2]
+      lcl_1 = reg_10 : u64
+    live: [0, 1, 2]
+      Jump(LBL_4)
+    live: [0, 1, 2]
+  LBL_18:
+    live: [2]
+      reg_11 : u64 = Move(lcl_2)
+    live: []
+      Return(reg_11 : u64)
+    live: []

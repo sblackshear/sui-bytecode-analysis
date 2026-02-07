@@ -4,7 +4,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use sui_bytecode_test::{BytecodeTestRunner, StubGenerator};
+use sui_bytecode_analysis::{BytecodeTestRunner, StubGenerator};
 
 #[derive(Parser)]
 #[command(name = "sui-bytecode-test")]
