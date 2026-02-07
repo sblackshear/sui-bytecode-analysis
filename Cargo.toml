@@ -30,26 +30,31 @@ path = "src/bin/analyze-upgradecap-calls.rs"
 name = "validate-call-graphs"
 path = "src/bin/validate-call-graphs.rs"
 
+[[bin]]
+name = "run-dataflow-analyses"
+path = "src/bin/run-dataflow-analyses.rs"
+
 [dependencies]
 # CLI
 clap = "4.5"
 anyhow = "1.0"
 
 # Sui infrastructure
-sui-move-build = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-sui-types = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+sui-move-build = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+sui-types = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
 
 # Move infrastructure
-move-binary-format = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-bytecode-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-core-types = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-compiler = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-unit-test = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e", features = ["tracing"] }
-move-vm-test-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-symbol-pool = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-coverage = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-command-line-common = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
-move-model-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "c22feda016cd3fc171a52cfc3f71f11732da700e" }
+move-binary-format = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-bytecode-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-core-types = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-compiler = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-unit-test = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48", features = ["tracing"] }
+move-vm-test-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-symbol-pool = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-coverage = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-command-line-common = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-model-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+move-stackless-bytecode-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
 
 # Graph
 petgraph = "0.5.1"
@@ -71,4 +76,5 @@ serde_json = "1.0"
 csv = "1.3"
 
 [dev-dependencies]
+insta = "1.42"
 tempfile = "3.14"

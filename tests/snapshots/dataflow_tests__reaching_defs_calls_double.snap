@@ -1,0 +1,15 @@
+---
+source: tests/dataflow_tests.rs
+expression: format_reaching_defs(func)
+---
+Function: double
+  LBL_0:
+    defs: {lcl_0: {entry:0}}
+      reg_0 : u64 = Copy(lcl_0)
+    defs: {lcl_0: {entry:0}}
+      reg_1 : u64 = Move(lcl_0)
+    defs: {}
+      reg_2 : u64 = Call 0x0::calls::add(reg_0 : u64, reg_1 : u64)
+    defs: {}
+      Return(reg_2 : u64)
+    defs: {}
