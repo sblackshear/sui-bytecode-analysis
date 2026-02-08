@@ -21,6 +21,7 @@ use sui_bytecode_analysis::{
     call_graph::CallGraph,
     corpus::{PackageDir, discover_packages, load_modules},
     dataflow::analyses::{liveness, reaching_defs},
+    entrypoints,
 };
 
 #[derive(Parser)]
@@ -35,8 +36,8 @@ struct Cli {
     dataset_path: PathBuf,
 
     /// Comma-separated list of analyses to run.
-    /// Valid values: call-graphs, dataflow. Default: all.
-    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string()])]
+    /// Valid values: call-graphs, dataflow, entrypoints. Default: all.
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string(), "entrypoints".to_string()])]
     analyses: Vec<String>,
 
     /// Write generated call graphs as `call_graph_generated.json` (only with call-graphs).
@@ -90,8 +91,10 @@ fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, C
         let module_name = module.name().as_str().to_owned();
 
         if package_id_str.is_none() {
-            package_id_str =
-                Some(format!("0x{}", module_id.address.to_canonical_string(false)));
+            package_id_str = Some(format!(
+                "0x{}",
+                module_id.address.to_canonical_string(false)
+            ));
         }
 
         let mut call_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -307,10 +310,11 @@ fn main() -> Result<()> {
 
     let run_call_graph_analysis = cli.analyses.iter().any(|a| a == "call-graphs");
     let run_dataflow_analysis = cli.analyses.iter().any(|a| a == "dataflow");
+    let run_entrypoints_analysis = cli.analyses.iter().any(|a| a == "entrypoints");
 
     for a in &cli.analyses {
-        if a != "call-graphs" && a != "dataflow" {
-            bail!("unknown analysis: '{a}'. Valid values: call-graphs, dataflow");
+        if a != "call-graphs" && a != "dataflow" && a != "entrypoints" {
+            bail!("unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints");
         }
     }
 
@@ -350,6 +354,12 @@ fn main() -> Result<()> {
     let df_functions_with_body = AtomicUsize::new(0);
     let df_blocks = AtomicUsize::new(0);
 
+    // Entrypoints counters.
+    let ep_pass = AtomicUsize::new(0);
+    let ep_error = AtomicUsize::new(0);
+    let ep_total_entrypoints = AtomicUsize::new(0);
+    let ep_total_modules = AtomicUsize::new(0);
+
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
 
@@ -368,6 +378,9 @@ fn main() -> Result<()> {
                 }
                 if run_dataflow_analysis {
                     df_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_entrypoints_analysis {
+                    ep_error.fetch_add(1, Ordering::Relaxed);
                 }
                 return;
             }
@@ -411,13 +424,28 @@ fn main() -> Result<()> {
                     df_pass.fetch_add(1, Ordering::Relaxed);
                     df_modules.fetch_add(stats.modules, Ordering::Relaxed);
                     df_functions.fetch_add(stats.functions, Ordering::Relaxed);
-                    df_functions_with_body
-                        .fetch_add(stats.functions_with_body, Ordering::Relaxed);
+                    df_functions_with_body.fetch_add(stats.functions_with_body, Ordering::Relaxed);
                     df_blocks.fetch_add(stats.total_blocks, Ordering::Relaxed);
                 }
                 Err(e) => {
                     df_error.fetch_add(1, Ordering::Relaxed);
                     eprintln!("ERROR [dataflow] {}: {e:#}", pkg.package_id);
+                }
+            }
+        }
+
+        // Entrypoints analysis.
+        if run_entrypoints_analysis {
+            match entrypoints::analyze(&modules) {
+                Ok(ep_map) => {
+                    ep_pass.fetch_add(1, Ordering::Relaxed);
+                    let n_entrypoints: usize = ep_map.values().map(|s| s.len()).sum();
+                    ep_total_entrypoints.fetch_add(n_entrypoints, Ordering::Relaxed);
+                    ep_total_modules.fetch_add(ep_map.len(), Ordering::Relaxed);
+                }
+                Err(e) => {
+                    ep_error.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("ERROR [entrypoints] {}: {e:#}", pkg.package_id);
                 }
             }
         }
@@ -454,6 +482,18 @@ fn main() -> Result<()> {
         eprintln!(
             "[dataflow] analyzed: {mods} modules, {funcs} functions ({funcs_body} with bodies), {blocks} basic blocks"
         );
+        if errors > 0 {
+            has_failures = true;
+        }
+    }
+
+    if run_entrypoints_analysis {
+        let pass = ep_pass.load(Ordering::Relaxed);
+        let errors = ep_error.load(Ordering::Relaxed);
+        let n_ep = ep_total_entrypoints.load(Ordering::Relaxed);
+        let n_mod = ep_total_modules.load(Ordering::Relaxed);
+        eprintln!("[entrypoints] {pass} passed, {errors} errors");
+        eprintln!("[entrypoints] found: {n_ep} entrypoints across {n_mod} modules");
         if errors > 0 {
             has_failures = true;
         }
