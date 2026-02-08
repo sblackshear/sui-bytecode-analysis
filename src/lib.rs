@@ -19,6 +19,7 @@ pub mod call_graph;
 pub mod corpus;
 pub mod dataflow;
 pub mod entrypoints;
+pub mod object_metadata;
 pub mod runner;
 pub mod stub_generator;
 

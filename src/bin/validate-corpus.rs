@@ -22,6 +22,7 @@ use sui_bytecode_analysis::{
     corpus::{PackageDir, discover_packages, load_modules},
     dataflow::analyses::{liveness, reaching_defs},
     entrypoints,
+    object_metadata,
 };
 
 #[derive(Parser)]
@@ -36,8 +37,8 @@ struct Cli {
     dataset_path: PathBuf,
 
     /// Comma-separated list of analyses to run.
-    /// Valid values: call-graphs, dataflow, entrypoints. Default: all.
-    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string(), "entrypoints".to_string()])]
+    /// Valid values: call-graphs, dataflow, entrypoints, object-metadata. Default: all.
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string(), "entrypoints".to_string(), "object-metadata".to_string()])]
     analyses: Vec<String>,
 
     /// Write generated call graphs as `call_graph_generated.json` (only with call-graphs).
@@ -311,10 +312,11 @@ fn main() -> Result<()> {
     let run_call_graph_analysis = cli.analyses.iter().any(|a| a == "call-graphs");
     let run_dataflow_analysis = cli.analyses.iter().any(|a| a == "dataflow");
     let run_entrypoints_analysis = cli.analyses.iter().any(|a| a == "entrypoints");
+    let run_object_metadata_analysis = cli.analyses.iter().any(|a| a == "object-metadata");
 
     for a in &cli.analyses {
-        if a != "call-graphs" && a != "dataflow" && a != "entrypoints" {
-            bail!("unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints");
+        if a != "call-graphs" && a != "dataflow" && a != "entrypoints" && a != "object-metadata" {
+            bail!("unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints, object-metadata");
         }
     }
 
@@ -360,6 +362,18 @@ fn main() -> Result<()> {
     let ep_total_entrypoints = AtomicUsize::new(0);
     let ep_total_modules = AtomicUsize::new(0);
 
+    // Object-metadata counters.
+    let om_pass = AtomicUsize::new(0);
+    let om_error = AtomicUsize::new(0);
+    let om_object_types = AtomicUsize::new(0);
+    let om_owned = AtomicUsize::new(0);
+    let om_immutable = AtomicUsize::new(0);
+    let om_shared = AtomicUsize::new(0);
+    let om_party = AtomicUsize::new(0);
+    let om_receive = AtomicUsize::new(0);
+    let om_singletons = AtomicUsize::new(0);
+    let om_dynamic_fields = AtomicUsize::new(0);
+
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
 
@@ -381,6 +395,9 @@ fn main() -> Result<()> {
                 }
                 if run_entrypoints_analysis {
                     ep_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_object_metadata_analysis {
+                    om_error.fetch_add(1, Ordering::Relaxed);
                 }
                 return;
             }
@@ -449,6 +466,43 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        // Object-metadata analysis.
+        if run_object_metadata_analysis {
+            match object_metadata::analyze(&modules) {
+                Ok(table) => {
+                    om_pass.fetch_add(1, Ordering::Relaxed);
+                    om_object_types.fetch_add(table.len(), Ordering::Relaxed);
+                    for meta in table.values() {
+                        if meta.ownership.contains(&object_metadata::Ownership::Owned) {
+                            om_owned.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.ownership.contains(&object_metadata::Ownership::Immutable) {
+                            om_immutable.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.ownership.contains(&object_metadata::Ownership::Shared) {
+                            om_shared.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.ownership.contains(&object_metadata::Ownership::Party) {
+                            om_party.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.ownership.contains(&object_metadata::Ownership::Receive) {
+                            om_receive.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.singleton {
+                            om_singletons.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if meta.dynamic_fields {
+                            om_dynamic_fields.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(e) => {
+                    om_error.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("ERROR [object-metadata] {}: {e:#}", pkg.package_id);
+                }
+            }
+        }
     });
 
     eprintln!();
@@ -494,6 +548,26 @@ fn main() -> Result<()> {
         let n_mod = ep_total_modules.load(Ordering::Relaxed);
         eprintln!("[entrypoints] {pass} passed, {errors} errors");
         eprintln!("[entrypoints] found: {n_ep} entrypoints across {n_mod} modules");
+        if errors > 0 {
+            has_failures = true;
+        }
+    }
+
+    if run_object_metadata_analysis {
+        let pass = om_pass.load(Ordering::Relaxed);
+        let errors = om_error.load(Ordering::Relaxed);
+        let n_types = om_object_types.load(Ordering::Relaxed);
+        let n_owned = om_owned.load(Ordering::Relaxed);
+        let n_immutable = om_immutable.load(Ordering::Relaxed);
+        let n_shared = om_shared.load(Ordering::Relaxed);
+        let n_party = om_party.load(Ordering::Relaxed);
+        let n_receive = om_receive.load(Ordering::Relaxed);
+        let n_singletons = om_singletons.load(Ordering::Relaxed);
+        let n_dyn = om_dynamic_fields.load(Ordering::Relaxed);
+        eprintln!("[object-metadata] {pass} passed, {errors} errors");
+        eprintln!("[object-metadata] found: {n_types} object types");
+        eprintln!("[object-metadata] ownership: {n_owned} owned, {n_immutable} immutable, {n_shared} shared, {n_party} party, {n_receive} receive");
+        eprintln!("[object-metadata] {n_singletons} singletons, {n_dyn} with dynamic fields");
         if errors > 0 {
             has_failures = true;
         }
