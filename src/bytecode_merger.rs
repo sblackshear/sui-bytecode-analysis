@@ -15,8 +15,8 @@ use move_binary_format::{
         EnumDefInstantiationIndex, EnumDefinitionIndex, FieldHandleIndex, FieldInstantiationIndex,
         FunctionDefinition, FunctionDefinitionIndex, FunctionHandle, FunctionHandleIndex,
         FunctionInstantiationIndex, IdentifierIndex, ModuleHandleIndex, Signature, SignatureIndex,
-        SignatureToken, StructDefInstantiationIndex, StructDefinitionIndex,
-        VariantHandleIndex, VariantInstantiationHandleIndex,
+        SignatureToken, StructDefInstantiationIndex, StructDefinitionIndex, VariantHandleIndex,
+        VariantInstantiationHandleIndex,
     },
 };
 use std::collections::BTreeMap;
@@ -138,7 +138,8 @@ impl BytecodeMerger {
         let test_field_instantiations: Vec<_> = self.tests.field_instantiations().to_vec();
         let test_enum_def_instantiations: Vec<_> = self.tests.enum_def_instantiations.to_vec();
         let test_variant_handles: Vec<_> = self.tests.variant_handles().to_vec();
-        let test_variant_instantiation_handles: Vec<_> = self.tests.variant_instantiation_handles().to_vec();
+        let test_variant_instantiation_handles: Vec<_> =
+            self.tests.variant_instantiation_handles().to_vec();
         let num_struct_defs = self.tests.struct_defs().len();
         let num_enum_defs = self.tests.enum_defs().len();
 
@@ -340,7 +341,10 @@ impl BytecodeMerger {
         // Merge variant handles
         for (test_idx, handle) in test_variant_handles.iter().enumerate() {
             let remapped_handle = move_binary_format::file_format::VariantHandle {
-                enum_def: *remap.enum_defs.get(&handle.enum_def).unwrap_or(&handle.enum_def),
+                enum_def: *remap
+                    .enum_defs
+                    .get(&handle.enum_def)
+                    .unwrap_or(&handle.enum_def),
                 variant: handle.variant,
             };
             let base_idx = self.find_or_add_variant_handle(remapped_handle);
@@ -451,9 +455,7 @@ impl BytecodeMerger {
 
             // Function calls
             Call(idx) => Call(*remap.function_handles.get(idx).unwrap_or(idx)),
-            CallGeneric(idx) => {
-                CallGeneric(*remap.function_instantiations.get(idx).unwrap_or(idx))
-            }
+            CallGeneric(idx) => CallGeneric(*remap.function_instantiations.get(idx).unwrap_or(idx)),
 
             // Struct operations
             Pack(idx) => Pack(*remap.struct_defs.get(idx).unwrap_or(idx)),
@@ -484,9 +486,7 @@ impl BytecodeMerger {
             VecMutBorrow(sig_idx) => {
                 VecMutBorrow(*remap.signatures.get(sig_idx).unwrap_or(sig_idx))
             }
-            VecPushBack(sig_idx) => {
-                VecPushBack(*remap.signatures.get(sig_idx).unwrap_or(sig_idx))
-            }
+            VecPushBack(sig_idx) => VecPushBack(*remap.signatures.get(sig_idx).unwrap_or(sig_idx)),
             VecPopBack(sig_idx) => VecPopBack(*remap.signatures.get(sig_idx).unwrap_or(sig_idx)),
             VecUnpack(sig_idx, n) => {
                 VecUnpack(*remap.signatures.get(sig_idx).unwrap_or(sig_idx), *n)
@@ -563,7 +563,9 @@ impl BytecodeMerger {
             Bool | U8 | U16 | U32 | U64 | U128 | U256 | Address | Signer => token.clone(),
             TypeParameter(idx) => TypeParameter(*idx),
             Vector(inner) => Vector(Box::new(Self::remap_signature_token_static(inner, remap))),
-            Reference(inner) => Reference(Box::new(Self::remap_signature_token_static(inner, remap))),
+            Reference(inner) => {
+                Reference(Box::new(Self::remap_signature_token_static(inner, remap)))
+            }
             MutableReference(inner) => {
                 MutableReference(Box::new(Self::remap_signature_token_static(inner, remap)))
             }

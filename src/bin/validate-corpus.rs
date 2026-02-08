@@ -21,8 +21,7 @@ use sui_bytecode_analysis::{
     call_graph::CallGraph,
     corpus::{PackageDir, discover_packages, load_modules},
     dataflow::analyses::{liveness, reaching_defs},
-    entrypoints,
-    object_metadata,
+    entrypoints, object_metadata,
 };
 
 #[derive(Parser)]
@@ -316,7 +315,9 @@ fn main() -> Result<()> {
 
     for a in &cli.analyses {
         if a != "call-graphs" && a != "dataflow" && a != "entrypoints" && a != "object-metadata" {
-            bail!("unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints, object-metadata");
+            bail!(
+                "unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints, object-metadata"
+            );
         }
     }
 
@@ -477,7 +478,10 @@ fn main() -> Result<()> {
                         if meta.ownership.contains(&object_metadata::Ownership::Owned) {
                             om_owned.fetch_add(1, Ordering::Relaxed);
                         }
-                        if meta.ownership.contains(&object_metadata::Ownership::Immutable) {
+                        if meta
+                            .ownership
+                            .contains(&object_metadata::Ownership::Immutable)
+                        {
                             om_immutable.fetch_add(1, Ordering::Relaxed);
                         }
                         if meta.ownership.contains(&object_metadata::Ownership::Shared) {
@@ -486,7 +490,10 @@ fn main() -> Result<()> {
                         if meta.ownership.contains(&object_metadata::Ownership::Party) {
                             om_party.fetch_add(1, Ordering::Relaxed);
                         }
-                        if meta.ownership.contains(&object_metadata::Ownership::Receive) {
+                        if meta
+                            .ownership
+                            .contains(&object_metadata::Ownership::Receive)
+                        {
                             om_receive.fetch_add(1, Ordering::Relaxed);
                         }
                         if meta.singleton {
@@ -566,7 +573,9 @@ fn main() -> Result<()> {
         let n_dyn = om_dynamic_fields.load(Ordering::Relaxed);
         eprintln!("[object-metadata] {pass} passed, {errors} errors");
         eprintln!("[object-metadata] found: {n_types} object types");
-        eprintln!("[object-metadata] ownership: {n_owned} owned, {n_immutable} immutable, {n_shared} shared, {n_party} party, {n_receive} receive");
+        eprintln!(
+            "[object-metadata] ownership: {n_owned} owned, {n_immutable} immutable, {n_shared} shared, {n_party} party, {n_receive} receive"
+        );
         eprintln!("[object-metadata] {n_singletons} singletons, {n_dyn} with dynamic fields");
         if errors > 0 {
             has_failures = true;

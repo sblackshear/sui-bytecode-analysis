@@ -119,7 +119,8 @@ fn apply_simple_patch(original: &str, patch: &str) -> Result<String> {
 
     let mut result = String::new();
     result.push_str(&original[..header_end]);
-    result.push_str("    // ══════════════════════════════════════════════════════════════════\n\n");
+    result
+        .push_str("    // ══════════════════════════════════════════════════════════════════\n\n");
     result.push_str(&new_test_code);
     result.push_str("}\n");
 
@@ -181,7 +182,10 @@ fn test_private_function_access() -> Result<()> {
         stub_dir.join("Move.toml").exists(),
         "Move.toml not generated"
     );
-    assert!(stub_dir.join("sources").exists(), "sources dir not generated");
+    assert!(
+        stub_dir.join("sources").exists(),
+        "sources dir not generated"
+    );
 
     // Step 3: Apply patch to add tests (includes one intentional failure)
     apply_patch(&stub_dir, &patch_file).context("Failed to apply patch")?;
@@ -200,10 +204,7 @@ fn test_private_function_access() -> Result<()> {
         "Expected all tests to pass, but {} failed",
         diagnostics.num_failed
     );
-    assert!(
-        diagnostics.all_passed,
-        "Expected all_passed to be true"
-    );
+    assert!(diagnostics.all_passed, "Expected all_passed to be true");
     assert_eq!(
         diagnostics.num_passed, 2,
         "Expected exactly 2 tests (test_private_function_returns_42 and test_increment_works)"
@@ -308,10 +309,7 @@ test_me = "0x0"
         "Expected all tests to pass, but {} failed",
         diagnostics.num_failed
     );
-    assert!(
-        diagnostics.all_passed,
-        "Expected all_passed to be true"
-    );
+    assert!(diagnostics.all_passed, "Expected all_passed to be true");
     assert_eq!(
         diagnostics.num_passed, 3,
         "Expected exactly 3 tests (test_default_vault_has_correct_secret, test_custom_vault_with_test_helper, test_wrong_secret_fails)"

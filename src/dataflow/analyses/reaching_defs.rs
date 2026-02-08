@@ -12,7 +12,7 @@
 //! A `Move` of a local kills its definitions (the local is no longer usable after a move).
 
 use crate::dataflow::{
-    analysis::{block_successors, BlockState, StateMap, TransferFunctions},
+    analysis::{BlockState, StateMap, TransferFunctions, block_successors},
     domains::{AbstractDomain, JoinResult, MapDomain, SetDomain},
 };
 use move_stackless_bytecode_2::ast::{Function, Instruction, Label, LocalId, RValue};
@@ -121,9 +121,7 @@ pub fn analyze(func: &Function, num_locals: usize) -> StateMap<ReachingDefsState
 
         for succ in block_successors(block) {
             if let Some(succ_state) = state_map.get_mut(&succ) {
-                if succ_state.pre.join(&post) == JoinResult::Changed
-                    && !work_list.contains(&succ)
-                {
+                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
                     work_list.push_back(succ);
                 }
             }

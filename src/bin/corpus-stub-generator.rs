@@ -21,11 +21,17 @@ use walkdir::WalkDir;
 #[command(about = "Generate test wrapper modules for Move corpus")]
 struct Args {
     /// Root directory of the corpus
-    #[arg(long, default_value = "/Users/shb/sui-packages/packages/mainnet_most_used")]
+    #[arg(
+        long,
+        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used"
+    )]
     corpus_root: PathBuf,
 
     /// Output directory for generated stubs
-    #[arg(long, default_value = "/Users/shb/sui-packages/packages/mainnet_most_used_stubs")]
+    #[arg(
+        long,
+        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used_stubs"
+    )]
     output_root: PathBuf,
 
     /// Parse and analyze without writing files
@@ -106,7 +112,9 @@ fn main() -> Result<()> {
 
     if args.verbose {
         tracing_subscriber::fmt()
-            .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::DEBUG.into()))
+            .with_env_filter(
+                EnvFilter::from_default_env().add_directive(tracing::Level::DEBUG.into()),
+            )
             .init();
     }
 
@@ -143,12 +151,17 @@ fn main() -> Result<()> {
                         Ok(_) => {
                             stats.stubs_generated += 1;
                             if args.verbose {
-                                println!("  ✓ Generated stub for {}::{}", module_info.address, module_info.name);
+                                println!(
+                                    "  ✓ Generated stub for {}::{}",
+                                    module_info.address, module_info.name
+                                );
                             }
                             module_infos.push(module_info);
                         }
                         Err(e) => {
-                            stats.errors.push((path.clone(), format!("Failed to write stub: {}", e)));
+                            stats
+                                .errors
+                                .push((path.clone(), format!("Failed to write stub: {}", e)));
                         }
                     }
                 } else {
@@ -180,7 +193,10 @@ fn main() -> Result<()> {
         fs::write(&args.coverage_output, report_json)?;
 
         print_coverage_summary(&report);
-        println!("\nCoverage report written to: {}", args.coverage_output.display());
+        println!(
+            "\nCoverage report written to: {}",
+            args.coverage_output.display()
+        );
     }
 
     Ok(())
@@ -234,13 +250,17 @@ fn extract_module_info(path: &Path) -> Result<(String, String)> {
     while let Some(parent) = current.parent() {
         if let Some(dir_name) = current.file_name().and_then(|s| s.to_str()) {
             // Check if this looks like an address directory (starts with 0x or is a hex string)
-            if dir_name.starts_with("0x") || dir_name.len() > 10 && dir_name.chars().all(|c| c.is_ascii_hexdigit()) {
+            if dir_name.starts_with("0x")
+                || dir_name.len() > 10 && dir_name.chars().all(|c| c.is_ascii_hexdigit())
+            {
                 address_part = Some(dir_name);
                 if let Some(prefix_dir) = parent.file_name().and_then(|s| s.to_str())
-                    && prefix_dir.starts_with("0x") && prefix_dir.len() <= 4 {
-                        prefix_part = Some(prefix_dir);
-                        break;
-                    }
+                    && prefix_dir.starts_with("0x")
+                    && prefix_dir.len() <= 4
+                {
+                    prefix_part = Some(prefix_dir);
+                    break;
+                }
             }
         }
         current = parent;
@@ -339,7 +359,10 @@ fn write_stub(output_root: &Path, module_info: &ModuleInfo) -> Result<()> {
     let stub_content = generate_stub_content(module_info);
 
     // Determine output path: {output_root}/{prefix}/{full_address}/sources/{module}_wrapper.move
-    let address_without_0x = module_info.address.strip_prefix("0x").unwrap_or(&module_info.address);
+    let address_without_0x = module_info
+        .address
+        .strip_prefix("0x")
+        .unwrap_or(&module_info.address);
     let prefix = if address_without_0x.len() >= 2 {
         format!("0x{}", &address_without_0x[..2])
     } else {
@@ -351,8 +374,12 @@ fn write_stub(output_root: &Path, module_info: &ModuleInfo) -> Result<()> {
         .join(&module_info.address)
         .join("sources");
 
-    fs::create_dir_all(&output_dir)
-        .with_context(|| format!("Failed to create output directory: {}", output_dir.display()))?;
+    fs::create_dir_all(&output_dir).with_context(|| {
+        format!(
+            "Failed to create output directory: {}",
+            output_dir.display()
+        )
+    })?;
 
     let output_file = output_dir.join(format!("{}_wrapper.move", module_info.name));
 
@@ -368,8 +395,14 @@ fn generate_stub_content(module_info: &ModuleInfo) -> String {
 
     if let Some(params) = &module_info.init_params {
         let param_args = generate_param_args(params, module_name);
-        let otw_decl = if params.iter().any(|p| matches!(p, InitParameter::Otw { .. })) {
-            format!("    public struct {} has drop {{}}\n\n", module_name.to_uppercase())
+        let otw_decl = if params
+            .iter()
+            .any(|p| matches!(p, InitParameter::Otw { .. }))
+        {
+            format!(
+                "    public struct {} has drop {{}}\n\n",
+                module_name.to_uppercase()
+            )
         } else {
             String::new()
         };
@@ -439,7 +472,11 @@ fn generate_root_manifest(output_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn collect_coverage(_corpus_root: &Path, module_infos: &[ModuleInfo], verbose: bool) -> Result<Vec<CoverageResult>> {
+fn collect_coverage(
+    _corpus_root: &Path,
+    module_infos: &[ModuleInfo],
+    verbose: bool,
+) -> Result<Vec<CoverageResult>> {
     println!("Building stubs package...");
 
     let stubs_dir = PathBuf::from("/Users/shb/sui-packages/packages/mainnet_most_used_stubs");
@@ -478,7 +515,11 @@ fn collect_coverage(_corpus_root: &Path, module_infos: &[ModuleInfo], verbose: b
     // Generate results for each module
     let mut results = Vec::new();
     for module_info in module_infos {
-        let test_name = format!("{}::{}::run_me", module_info.address, format!("{}_wrapper", module_info.name));
+        let test_name = format!(
+            "{}::{}::run_me",
+            module_info.address,
+            format!("{}_wrapper", module_info.name)
+        );
         let test_success = passed_tests.contains(&test_name);
 
         results.push(CoverageResult {
@@ -487,7 +528,11 @@ fn collect_coverage(_corpus_root: &Path, module_infos: &[ModuleInfo], verbose: b
             has_init: module_info.init_params.is_some(),
             build_success: true,
             test_success,
-            error_message: if test_success { None } else { Some("Test failed or not run".to_string()) },
+            error_message: if test_success {
+                None
+            } else {
+                Some("Test failed or not run".to_string())
+            },
         });
     }
 
@@ -522,7 +567,6 @@ fn extract_test_name(line: &str) -> Option<String> {
     None
 }
 
-
 fn generate_coverage_report(results: &[CoverageResult]) -> CoverageReport {
     let build_success_count = results.iter().filter(|r| r.build_success).count();
     let test_success_count = results.iter().filter(|r| r.test_success).count();
@@ -543,15 +587,23 @@ fn print_coverage_summary(report: &CoverageReport) {
     println!("Timestamp: {}", report.timestamp);
     println!("Total modules tested: {}", report.total_modules);
     println!("Modules with init: {}", report.modules_with_init);
-    println!("Build success: {} ({:.1}%)",
+    println!(
+        "Build success: {} ({:.1}%)",
         report.build_success_count,
-        100.0 * report.build_success_count as f64 / report.total_modules as f64);
-    println!("Test success: {} ({:.1}%)",
+        100.0 * report.build_success_count as f64 / report.total_modules as f64
+    );
+    println!(
+        "Test success: {} ({:.1}%)",
         report.test_success_count,
-        100.0 * report.test_success_count as f64 / report.modules_with_init as f64);
+        100.0 * report.test_success_count as f64 / report.modules_with_init as f64
+    );
 
     let build_failures = report.results.iter().filter(|r| !r.build_success).count();
-    let test_failures = report.results.iter().filter(|r| r.has_init && r.build_success && !r.test_success).count();
+    let test_failures = report
+        .results
+        .iter()
+        .filter(|r| r.has_init && r.build_success && !r.test_success)
+        .count();
 
     println!("\nFailure breakdown:");
     println!("  Build failures: {}", build_failures);

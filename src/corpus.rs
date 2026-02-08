@@ -38,9 +38,7 @@ pub fn discover_packages(dataset_path: &Path, filter: Option<&str>) -> Result<Ve
         let prefix_str = prefix_name.to_string_lossy();
 
         let mut pkg_dirs: Vec<_> = fs::read_dir(prefix_entry.path())
-            .with_context(|| {
-                format!("cannot read prefix dir: {}", prefix_entry.path().display())
-            })?
+            .with_context(|| format!("cannot read prefix dir: {}", prefix_entry.path().display()))?
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_dir())
             .collect();
@@ -75,12 +73,7 @@ pub fn load_modules(bytecode_dir: &Path) -> Result<Vec<CompiledModule>> {
     let mut entries: Vec<_> = fs::read_dir(bytecode_dir)
         .with_context(|| format!("cannot read bytecode dir: {}", bytecode_dir.display()))?
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .map(|ext| ext == "mv")
-                .unwrap_or(false)
-        })
+        .filter(|e| e.path().extension().map(|ext| ext == "mv").unwrap_or(false))
         .collect();
     entries.sort_by_key(|e| e.file_name());
 

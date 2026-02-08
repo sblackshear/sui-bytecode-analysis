@@ -14,9 +14,7 @@ use move_binary_format::CompiledModule;
 use move_binary_format::normalized as norm;
 use move_core_types::account_address::AccountAddress;
 use move_model_2::{compiled_model::Model, model::ModelConfig};
-use move_stackless_bytecode_2::ast::{
-    DataOp, Instruction, LocalOp, RValue, RegId, Trivial,
-};
+use move_stackless_bytecode_2::ast::{DataOp, Instruction, LocalOp, RValue, RegId, Trivial};
 use move_symbol_pool::Symbol;
 
 use crate::call_graph::CallGraph;
@@ -110,10 +108,7 @@ fn build_lookup(object_types: &BTreeSet<ObjectTypeId>) -> ObjectTypeLookup {
 }
 
 /// Check whether a normalized `Type<Symbol>` refers to a declared object type.
-fn type_matches_object(
-    ty: &norm::Type<Symbol>,
-    lookup: &ObjectTypeLookup,
-) -> Option<ObjectTypeId> {
+fn type_matches_object(ty: &norm::Type<Symbol>, lookup: &ObjectTypeLookup) -> Option<ObjectTypeId> {
     match ty {
         norm::Type::Datatype(dt) => {
             let key = (dt.module.address, dt.module.name, dt.name);
@@ -186,16 +181,66 @@ struct TransferSpec {
 }
 
 const TRANSFER_SPECS: &[TransferSpec] = &[
-    TransferSpec { name: "transfer", ownership: Ownership::Owned, arg_index: 0, unwrap: false },
-    TransferSpec { name: "public_transfer", ownership: Ownership::Owned, arg_index: 0, unwrap: false },
-    TransferSpec { name: "freeze_object", ownership: Ownership::Immutable, arg_index: 0, unwrap: false },
-    TransferSpec { name: "public_freeze_object", ownership: Ownership::Immutable, arg_index: 0, unwrap: false },
-    TransferSpec { name: "share_object", ownership: Ownership::Shared, arg_index: 0, unwrap: false },
-    TransferSpec { name: "public_share_object", ownership: Ownership::Shared, arg_index: 0, unwrap: false },
-    TransferSpec { name: "party_transfer", ownership: Ownership::Party, arg_index: 0, unwrap: false },
-    TransferSpec { name: "public_party_transfer", ownership: Ownership::Party, arg_index: 0, unwrap: false },
-    TransferSpec { name: "receive", ownership: Ownership::Receive, arg_index: 1, unwrap: true },
-    TransferSpec { name: "public_receive", ownership: Ownership::Receive, arg_index: 1, unwrap: true },
+    TransferSpec {
+        name: "transfer",
+        ownership: Ownership::Owned,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "public_transfer",
+        ownership: Ownership::Owned,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "freeze_object",
+        ownership: Ownership::Immutable,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "public_freeze_object",
+        ownership: Ownership::Immutable,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "share_object",
+        ownership: Ownership::Shared,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "public_share_object",
+        ownership: Ownership::Shared,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "party_transfer",
+        ownership: Ownership::Party,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "public_party_transfer",
+        ownership: Ownership::Party,
+        arg_index: 0,
+        unwrap: false,
+    },
+    TransferSpec {
+        name: "receive",
+        ownership: Ownership::Receive,
+        arg_index: 1,
+        unwrap: true,
+    },
+    TransferSpec {
+        name: "public_receive",
+        ownership: Ownership::Receive,
+        arg_index: 1,
+        unwrap: true,
+    },
 ];
 
 /// Analyze ownership for all object types across reachable functions.
@@ -224,7 +269,11 @@ fn analyze_ownership(
 
                 for (_label, block) in &func.basic_blocks {
                     for instr in &block.instructions {
-                        if let Instruction::AssignReg { lhs: _, rhs: RValue::Call { target, args } } = instr {
+                        if let Instruction::AssignReg {
+                            lhs: _,
+                            rhs: RValue::Call { target, args },
+                        } = instr
+                        {
                             if target.0.address != sui || target.0.name.as_str() != "transfer" {
                                 continue;
                             }
@@ -262,10 +311,7 @@ fn analyze_ownership(
 }
 
 /// Unwrap a type like `Receiving<T>` to get T, then check if T matches an object type.
-fn unwrap_type_arg(
-    ty: &norm::Type<Symbol>,
-    lookup: &ObjectTypeLookup,
-) -> Option<ObjectTypeId> {
+fn unwrap_type_arg(ty: &norm::Type<Symbol>, lookup: &ObjectTypeLookup) -> Option<ObjectTypeId> {
     match ty {
         norm::Type::Datatype(dt) => {
             if let Some(inner) = dt.type_arguments.first() {
@@ -303,7 +349,11 @@ fn collect_pack_sites(
                     for instr in &block.instructions {
                         if let Instruction::AssignReg {
                             lhs: _,
-                            rhs: RValue::Data { op: DataOp::Pack(struct_ref), .. },
+                            rhs:
+                                RValue::Data {
+                                    op: DataOp::Pack(struct_ref),
+                                    ..
+                                },
                         } = instr
                         {
                             let key = (
@@ -351,10 +401,8 @@ fn analyze_singletons(
     }
 
     // Collect types packed in non-init entrypoint reachable sets.
-    let non_init_entrypoints: BTreeSet<_> = entrypoints
-        .difference(init_functions)
-        .copied()
-        .collect();
+    let non_init_entrypoints: BTreeSet<_> =
+        entrypoints.difference(init_functions).copied().collect();
 
     let mut non_init_packed: BTreeSet<ObjectTypeId> = BTreeSet::new();
     for ep in &non_init_entrypoints {
@@ -417,10 +465,13 @@ fn analyze_dynamic_fields(
                             // Rule 1: BorrowField on UID field → track the register
                             Instruction::AssignReg {
                                 lhs,
-                                rhs: RValue::Data {
-                                    op: DataOp::MutBorrowField(field_ref) | DataOp::ImmBorrowField(field_ref),
-                                    ..
-                                },
+                                rhs:
+                                    RValue::Data {
+                                        op:
+                                            DataOp::MutBorrowField(field_ref)
+                                            | DataOp::ImmBorrowField(field_ref),
+                                        ..
+                                    },
                             } => {
                                 if is_uid_field(field_ref, &sui) {
                                     let struct_key = (
@@ -430,16 +481,25 @@ fn analyze_dynamic_fields(
                                     );
                                     if lookup.contains(&struct_key) {
                                         if let Some(reg) = lhs.first() {
-                                            reg_tracking.insert(reg.name, ObjectTypeId {
-                                                module_id: field_ref.struct_.defining_module.clone(),
-                                                type_name: field_ref.struct_.name,
-                                            });
+                                            reg_tracking.insert(
+                                                reg.name,
+                                                ObjectTypeId {
+                                                    module_id: field_ref
+                                                        .struct_
+                                                        .defining_module
+                                                        .clone(),
+                                                    type_name: field_ref.struct_.name,
+                                                },
+                                            );
                                         }
                                     }
                                 }
                             }
                             // Rule 2: StoreLoc from tracked register → track the local
-                            Instruction::StoreLoc { loc, value: Trivial::Register(reg) } => {
+                            Instruction::StoreLoc {
+                                loc,
+                                value: Trivial::Register(reg),
+                            } => {
                                 if let Some(ot) = reg_tracking.get(&reg.name) {
                                     local_tracking.insert(*loc, ot.clone());
                                 }
@@ -447,7 +507,11 @@ fn analyze_dynamic_fields(
                             // Rule 3: Load from tracked local → track the register
                             Instruction::AssignReg {
                                 lhs,
-                                rhs: RValue::Local { op: LocalOp::Move | LocalOp::Copy | LocalOp::Borrow(_), arg },
+                                rhs:
+                                    RValue::Local {
+                                        op: LocalOp::Move | LocalOp::Copy | LocalOp::Borrow(_),
+                                        arg,
+                                    },
                             } => {
                                 if let Some(ot) = local_tracking.get(arg) {
                                     if let Some(reg) = lhs.first() {

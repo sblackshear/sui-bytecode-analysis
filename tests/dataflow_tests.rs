@@ -22,23 +22,24 @@ use sui_move_build::BuildConfig;
 fn compile_fixture() -> Vec<CompiledModule> {
     let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dataflow_fixtures");
     let config = BuildConfig::new_for_testing();
-    let compiled = config.build(&fixture_dir).unwrap_or_else(|e| panic!("fixture compilation failed: {e:#}"));
+    let compiled = config
+        .build(&fixture_dir)
+        .unwrap_or_else(|e| panic!("fixture compilation failed: {e:#}"));
 
     let mut modules = Vec::new();
     for unit in compiled.get_modules() {
         let mut bytes = vec![];
         unit.serialize_with_version(unit.version, &mut bytes)
             .expect("serialize failed");
-        let module =
-            CompiledModule::deserialize_with_defaults(&bytes).expect("deserialize failed");
+        let module = CompiledModule::deserialize_with_defaults(&bytes).expect("deserialize failed");
         modules.push(module);
     }
     modules
 }
 
 fn to_stackless(modules: Vec<CompiledModule>) -> ast::StacklessBytecode {
-    let (_model, bytecode) =
-        move_stackless_bytecode_2::from_compiled_modules(modules, false).expect("translation failed");
+    let (_model, bytecode) = move_stackless_bytecode_2::from_compiled_modules(modules, false)
+        .expect("translation failed");
     bytecode
 }
 

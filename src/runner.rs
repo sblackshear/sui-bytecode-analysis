@@ -17,6 +17,7 @@ use move_compiler::{
 use move_core_types::language_storage::ModuleId;
 use move_coverage::coverage_map::{CoverageMap, output_map_to_file};
 use move_unit_test::test_runner::TestRunner;
+use std::io::Write;
 use std::{
     collections::BTreeMap,
     fs,
@@ -25,7 +26,6 @@ use std::{
 };
 use sui_move_build::BuildConfig;
 use walkdir::WalkDir;
-use std::io::Write;
 
 /// Diagnostics from a test run.
 #[derive(Debug, Clone)]
@@ -172,7 +172,12 @@ impl BytecodeTestRunner {
     ///
     /// # Returns
     /// Test diagnostics including number of tests run and pass/fail status
-    pub fn run(&self, filter: Option<&str>, threads: usize, coverage: bool) -> Result<TestDiagnostics> {
+    pub fn run(
+        &self,
+        filter: Option<&str>,
+        threads: usize,
+        coverage: bool,
+    ) -> Result<TestDiagnostics> {
         // Step 1: Compile the test package to get test plan and compiled modules
         let (test_plan, compiled_test_modules) = self.compile_test_package()?;
 
@@ -184,7 +189,8 @@ impl BytecodeTestRunner {
 
         // Step 4: Set up coverage tracing if requested
         let trace_path = self.test_package_path.join(".trace");
-        let coverage_map_path = self.test_package_path
+        let coverage_map_path = self
+            .test_package_path
             .join(".coverage_map")
             .with_extension(MOVE_COVERAGE_MAP_EXTENSION);
 
@@ -216,13 +222,13 @@ impl BytecodeTestRunner {
         };
 
         let mut runner = TestRunner::new(
-            1_000_000,  // execution_bound
+            1_000_000, // execution_bound
             num_threads,
-            true,  // report_stacktrace_on_abort
-            None,  // prng_seed
-            100,   // num_iters
-            false, // deterministic_generation
-            trace_location,  // trace_location
+            true,           // report_stacktrace_on_abort
+            None,           // prng_seed
+            100,            // num_iters
+            false,          // deterministic_generation
+            trace_location, // trace_location
             execution_plan,
             None, // native_function_table (use default)
             None, // cost_table (use default)

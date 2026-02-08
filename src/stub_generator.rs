@@ -12,8 +12,7 @@ use move_binary_format::{
     CompiledModule,
     file_format::{
         AbilitySet, DatatypeHandleIndex, DatatypeTyParameter, EnumDefinition, FieldDefinition,
-        FunctionDefinition, SignatureToken, StructDefinition,
-        StructFieldInformation, Visibility,
+        FunctionDefinition, SignatureToken, StructDefinition, StructFieldInformation, Visibility,
     },
 };
 use move_core_types::account_address::AccountAddress;
@@ -209,7 +208,10 @@ impl StubGenerator {
             "    // ══════════════════════════════════════════════════════════════════"
         )?;
         writeln!(source)?;
-        writeln!(source, "    // Test functions should be named with 'test_' prefix")?;
+        writeln!(
+            source,
+            "    // Test functions should be named with 'test_' prefix"
+        )?;
         writeln!(source, "    // Example:")?;
         writeln!(source, "    // fun test_example() {{")?;
         writeln!(source, "    //     // Your test code here")?;

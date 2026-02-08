@@ -190,9 +190,7 @@ fn analyze_forward<T: TransferFunctions>(
 
         for succ in block_successors(block) {
             if let Some(succ_state) = state_map.get_mut(&succ) {
-                if succ_state.pre.join(&post) == JoinResult::Changed
-                    && !work_list.contains(&succ)
-                {
+                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
                     work_list.push_back(succ);
                 }
             }
