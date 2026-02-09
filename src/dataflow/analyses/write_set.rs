@@ -317,15 +317,23 @@ impl WriteSet {
                     let extended: AliasSet = base_aliases
                         .iter()
                         .map(|ap| {
-                            // If the path already ends with a dynamic field
-                            // offset, further field refinement is meaningless
-                            // — the identity of the child is already lost.
-                            if ap.offsets().last().map_or(false, |o| o.is_dynamic()) {
-                                ap.clone()
-                            } else {
-                                let mut ext = ap.clone();
-                                ext.add_offset(Offset::field(field_name));
-                                ext
+                            match ap.offsets().last() {
+                                // If path ends with wildcard, keep it as wildcard.
+                                Some(Offset::Wildcard) => ap.clone(),
+                                // If path ends with VectorIndex (vec[_]), replace with
+                                // wildcard (vec[_]/*) to indicate "some field within
+                                // some element" since we don't know which element.
+                                Some(Offset::VectorIndex) => {
+                                    let mut ext = ap.clone();
+                                    ext.add_offset(Offset::wildcard());
+                                    ext
+                                }
+                                // Otherwise, add the specific field offset.
+                                _ => {
+                                    let mut ext = ap.clone();
+                                    ext.add_offset(Offset::field(field_name));
+                                    ext
+                                }
                             }
                         })
                         .collect();
@@ -523,8 +531,9 @@ impl WriteSet {
             // add(&mut UID, Name, Value)
             // remove(&mut UID, Name) -> Value
             // remove_if_exists(&mut UID, Name) -> Option<Value>
+            // internal_add, internal_remove (dynamic_object_field only)
             //   Write: parent/{_} or parent/{_obj}
-            "add" | "remove" | "remove_if_exists" => {
+            "add" | "remove" | "remove_if_exists" | "internal_add" | "internal_remove" => {
                 if let Some(uid_arg) = args.first() {
                     let uid_aliases = resolve_trivial(state, uid_arg);
                     let parent_dynamic: AliasSet = uid_aliases
@@ -544,13 +553,19 @@ impl WriteSet {
             }
 
             // borrow_mut(&mut UID, Name) -> &mut Value
-            //   No immediate write; return ref aliases parent/{_} or parent/{_obj}
-            "borrow_mut" => {
+            // internal_borrow_mut (dynamic_object_field only)
+            //   Return ref aliases parent/{_}/* or parent/{_obj}/*
+            //   (wildcard represents "some field within the child")
+            "borrow_mut" | "internal_borrow_mut" => {
                 if let Some(uid_arg) = args.first() {
                     let uid_aliases = resolve_trivial(state, uid_arg);
                     let parent_dynamic: AliasSet = uid_aliases
                         .iter()
-                        .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
+                        .map(|ap| {
+                            let mut path = ap.to_parent_dynamic_child(child_offset.clone());
+                            path.add_offset(Offset::wildcard());
+                            path
+                        })
                         .collect();
                     if let Some(r) = lhs.first() {
                         state.reg_aliases.insert(r.name, parent_dynamic);

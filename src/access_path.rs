@@ -84,6 +84,12 @@ pub enum Offset {
     /// child is not statically known. Further field refinement past this
     /// offset is meaningless.
     DynamicObjectField,
+
+    /// Wildcard representing "some field" within a container whose identity
+    /// is not statically known (e.g., a field within a dynamic child).
+    /// Used to distinguish mutating the container itself vs. mutating
+    /// fields within it.
+    Wildcard,
 }
 
 /// A unique identifier for a memory cell: a root followed by zero or more
@@ -177,14 +183,21 @@ impl Offset {
         Self::DynamicObjectField
     }
 
+    /// Create a wildcard offset representing "some field" within a container.
+    pub fn wildcard() -> Self {
+        Self::Wildcard
+    }
+
     /// Return `true` if this offset is the same in all concrete executions.
     ///
     /// Field offsets are statically known (they select a fixed member).
-    /// Vector indices and dynamic field offsets are not.
+    /// Vector indices, dynamic field offsets, and wildcards are not.
     pub fn is_statically_known(&self) -> bool {
         match self {
             Self::Field(_) => true,
-            Self::VectorIndex | Self::DynamicField | Self::DynamicObjectField => false,
+            Self::VectorIndex | Self::DynamicField | Self::DynamicObjectField | Self::Wildcard => {
+                false
+            }
         }
     }
 
@@ -296,8 +309,8 @@ impl fmt::Display for Offset {
         match self {
             Self::Field(name) => write!(f, ".{}", name),
             Self::VectorIndex => f.write_str("[_]"),
-            Self::DynamicField => f.write_str("/{_}"),
-            Self::DynamicObjectField => f.write_str("/{_obj}"),
+            Self::DynamicField | Self::DynamicObjectField => f.write_str("/{_}"),
+            Self::Wildcard => f.write_str("/*"),
         }
     }
 }
