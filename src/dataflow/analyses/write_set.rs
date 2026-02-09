@@ -308,9 +308,16 @@ impl WriteSet {
                     let extended: AliasSet = base_aliases
                         .iter()
                         .map(|ap| {
-                            let mut ext = ap.clone();
-                            ext.add_offset(Offset::field(field_name));
-                            ext
+                            // If the path already ends with a dynamic field
+                            // offset, further field refinement is meaningless
+                            // — the identity of the child is already lost.
+                            if ap.offsets().last().map_or(false, |o| o.is_dynamic()) {
+                                ap.clone()
+                            } else {
+                                let mut ext = ap.clone();
+                                ext.add_offset(Offset::field(field_name));
+                                ext
+                            }
                         })
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
@@ -428,6 +435,11 @@ impl WriteSet {
         label: Label,
         idx: usize,
     ) {
+        // ── Dynamic field calls are treated as special instructions ────────
+        if self.handle_dynamic_field_call(state, lhs, target, args, label, idx) {
+            return;
+        }
+
         // 1. Conservative write handling: for each arg that is by-value or
         //    &mut, add its aliases to the write set (the callee may write
         //    through it).
@@ -460,6 +472,76 @@ impl WriteSet {
             state
                 .reg_aliases
                 .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+        }
+    }
+
+    /// Handle calls to `0x2::dynamic_field` and `0x2::dynamic_object_field`
+    /// `{add, remove, remove_if_exists, borrow_mut}` as special instructions
+    /// rather than generic calls.
+    ///
+    /// Returns `true` if the call was handled (caller should not fall through
+    /// to conservative handling).
+    fn handle_dynamic_field_call(
+        &self,
+        state: &mut WriteSetState,
+        lhs: &[Register],
+        target: &(normalized::ModuleId<Symbol>, Symbol),
+        args: &[Trivial],
+        label: Label,
+        idx: usize,
+    ) -> bool {
+        if target.0.address != self.sui_addr {
+            return false;
+        }
+
+        let child_offset = match target.0.name.as_str() {
+            "dynamic_field" => Offset::dynamic_field(),
+            "dynamic_object_field" => Offset::dynamic_object_field(),
+            _ => return false,
+        };
+
+        let fn_name = target.1.as_str();
+        match fn_name {
+            // add(&mut UID, Name, Value)
+            // remove(&mut UID, Name) -> Value
+            // remove_if_exists(&mut UID, Name) -> Option<Value>
+            //   Write: parent/{_} or parent/{_obj}
+            "add" | "remove" | "remove_if_exists" => {
+                if let Some(uid_arg) = args.first() {
+                    let uid_aliases = resolve_trivial(state, uid_arg);
+                    let parent_dynamic: AliasSet = uid_aliases
+                        .iter()
+                        .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
+                        .collect();
+                    record_writes(&mut state.writes, &parent_dynamic);
+                }
+                // Assign CallReturn roots to return registers (remove/remove_if_exists).
+                for (return_idx, r) in lhs.iter().enumerate() {
+                    let cr_root = Root::call_return(label, idx, return_idx);
+                    state
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                }
+                true
+            }
+
+            // borrow_mut(&mut UID, Name) -> &mut Value
+            //   No immediate write; return ref aliases parent/{_} or parent/{_obj}
+            "borrow_mut" => {
+                if let Some(uid_arg) = args.first() {
+                    let uid_aliases = resolve_trivial(state, uid_arg);
+                    let parent_dynamic: AliasSet = uid_aliases
+                        .iter()
+                        .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
+                        .collect();
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, parent_dynamic);
+                    }
+                }
+                true
+            }
+
+            _ => false,
         }
     }
 }
