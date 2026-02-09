@@ -295,8 +295,8 @@ impl WriteSet {
         lhs: &[Register],
         op: &DataOp,
         args: &[Trivial],
-        _label: Label,
-        _idx: usize,
+        label: Label,
+        idx: usize,
     ) {
         match op {
             // ── Field borrowing ─────────────────────────────────────
@@ -385,9 +385,16 @@ impl WriteSet {
                 }
             }
 
-            // ── Pack / PackVariant: fresh value, no formal aliases ──
+            // ── Pack / PackVariant: fresh value with Pack root ──────
             DataOp::Pack(_) | DataOp::PackVariant(_) => {
-                for r in lhs {
+                if let Some(r) = lhs.first() {
+                    let pack_root = Root::pack(label, idx);
+                    state.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
+                }
+                for r in lhs.iter().skip(1) {
                     state.reg_aliases.insert(r.name, AliasSet::default());
                 }
             }
@@ -1152,7 +1159,7 @@ mod tests {
     #[test]
     fn test_pack_produces_fresh_value() {
         // fun test() { let s = Pack(MyStruct, [...]); }
-        // Pack result should not alias any formal.
+        // Pack result should get a Pack root, not alias any formal.
         let struct_ref = Box::new(normalized::StructRef {
             struct_: Rc::new(normalized::Struct {
                 defining_module: normalized::ModuleId {
@@ -1183,7 +1190,72 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 0);
+        // No writes (the packed value is never passed by-value to a call)
         assert!(summary.writes.is_empty());
+    }
+
+    #[test]
+    fn test_pack_then_share() {
+        // fun test() {
+        //   let obj = Pack(MyStruct, [...]);     // Pack{B0,0}
+        //   transfer::share_object(obj);
+        // }
+        // Pack{B0,0} should appear in ownership_flows[Shared]
+        let struct_ref = Box::new(normalized::StructRef {
+            struct_: Rc::new(normalized::Struct {
+                defining_module: normalized::ModuleId {
+                    address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                    name: sym("mod"),
+                },
+                name: sym("MyStruct"),
+                abilities: move_binary_format::file_format::AbilitySet::EMPTY,
+                type_parameters: vec![],
+                fields: normalized::Fields(Default::default()),
+            }),
+            type_arguments: Rc::new(vec![]),
+        });
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Pack(MyStruct, [...])
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Data {
+                            op: DataOp::Pack(struct_ref),
+                            args: vec![trivial_imm()],
+                        },
+                    },
+                    // store to local so we can pass to share
+                    Instruction::StoreLoc {
+                        loc: 0,
+                        value: trivial_reg(0),
+                    },
+                    // r1 = load local 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    // transfer::share_object(r1)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("share_object")),
+                            args: vec![trivial_reg(1)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 0);
+        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let pack_path = AccessPath::new_root(Root::pack(0, 0));
+        assert!(shared_trie.get_access_path(&pack_path).is_some());
     }
 
     #[test]

@@ -57,6 +57,14 @@ pub enum Root {
         /// Which return value (0 for single-return calls).
         return_idx: usize,
     },
+    /// Value freshly constructed by a Pack instruction at a specific site.
+    /// Used to track locally allocated objects through ownership flows.
+    Pack {
+        /// Basic block label of the Pack site.
+        label: Label,
+        /// Instruction index within the block.
+        instr_idx: usize,
+    },
 }
 
 /// Offset of an access path.
@@ -150,6 +158,16 @@ impl Root {
     /// Return `true` if this root is a call-return value.
     pub fn is_call_return(&self) -> bool {
         matches!(self, Self::CallReturn { .. })
+    }
+
+    /// Create a `Root` for a freshly packed value at a specific site.
+    pub fn pack(label: Label, instr_idx: usize) -> Self {
+        Root::Pack { label, instr_idx }
+    }
+
+    /// Return `true` if this root is a packed value.
+    pub fn is_pack(&self) -> bool {
+        matches!(self, Self::Pack { .. })
     }
 }
 
@@ -259,6 +277,7 @@ impl fmt::Display for Root {
                 instr_idx,
                 return_idx,
             } => write!(f, "CallReturn{{B{},{},{}}}", label, instr_idx, return_idx),
+            Self::Pack { label, instr_idx } => write!(f, "Pack{{B{},{}}}", label, instr_idx),
         }
     }
 }
@@ -576,5 +595,35 @@ mod tests {
         set.insert(Root::formal(0));
         set.insert(Root::call_return(1, 2, 0));
         assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn test_pack_root_constructors_and_predicates() {
+        let pack = Root::pack(0, 3);
+        assert!(pack.is_pack());
+        assert!(!pack.is_formal());
+        assert!(!pack.is_local());
+        assert!(!pack.is_return());
+        assert!(!pack.is_call_return());
+    }
+
+    #[test]
+    fn test_pack_display() {
+        let pack = Root::pack(2, 5);
+        assert_eq!(format!("{}", pack), "Pack{B2,5}");
+    }
+
+    #[test]
+    fn test_pack_ordering() {
+        let p1 = Root::pack(0, 1);
+        let p2 = Root::pack(0, 2);
+        assert!(p1 < p2);
+    }
+
+    #[test]
+    fn test_pack_access_path() {
+        let ap = AccessPath::new(Root::pack(1, 0), vec![Offset::field(sym("id"))]);
+        assert_eq!(format!("{}", ap), "Pack{B1,0}.id");
+        assert!(ap.root().is_pack());
     }
 }
