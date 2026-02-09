@@ -31,7 +31,11 @@ pub type StateMap<State> = BTreeMap<Label, BlockState<State>>;
 // CFG helpers
 
 /// Extract successor labels from the terminator of a basic block.
-pub fn block_successors(block: &BasicBlock) -> Vec<Label> {
+///
+/// `fallthrough` should be the next block label in code order (if any),
+/// used when the block doesn't end with an explicit terminator (implicit
+/// fall-through in the stackless bytecode).
+pub fn block_successors(block: &BasicBlock, fallthrough: Option<Label>) -> Vec<Label> {
     match block.instructions.last() {
         Some(Instruction::Jump(lbl)) => vec![*lbl],
         Some(Instruction::JumpIf {
@@ -41,19 +45,34 @@ pub fn block_successors(block: &BasicBlock) -> Vec<Label> {
         }) => vec![*then_label, *else_label],
         Some(Instruction::VariantSwitch { labels, .. }) => labels.clone(),
         Some(Instruction::Return(_) | Instruction::Abort(_)) => vec![],
-        // Non-terminator or empty block: no successors.
-        _ => vec![],
+        // Non-terminator or empty block: fall through to the next block.
+        _ => fallthrough.into_iter().collect(),
     }
+}
+
+/// Compute the fall-through map: for each block label, the next block label
+/// in code order (if any).
+///
+/// Since `basic_blocks` is a `BTreeMap`, iteration order is sorted by label,
+/// which corresponds to bytecode offset order.
+pub fn compute_fallthrough_map(func: &Function) -> BTreeMap<Label, Label> {
+    let labels: Vec<Label> = func.basic_blocks.keys().copied().collect();
+    let mut map = BTreeMap::new();
+    for w in labels.windows(2) {
+        map.insert(w[0], w[1]);
+    }
+    map
 }
 
 /// Compute predecessor map from the function's basic blocks.
 fn compute_predecessors(func: &Function) -> BTreeMap<Label, Vec<Label>> {
+    let fallthrough = compute_fallthrough_map(func);
     let mut preds: BTreeMap<Label, Vec<Label>> = BTreeMap::new();
     for (&label, _) in &func.basic_blocks {
         preds.entry(label).or_default();
     }
     for (&label, block) in &func.basic_blocks {
-        for succ in block_successors(block) {
+        for succ in block_successors(block, fallthrough.get(&label).copied()) {
             preds.entry(succ).or_default().push(label);
         }
     }
@@ -154,6 +173,7 @@ fn analyze_forward<T: TransferFunctions>(
     initial_state: T::State,
     func: &Function,
 ) -> StateMap<T::State> {
+    let fallthrough = compute_fallthrough_map(func);
     let mut state_map: StateMap<T::State> = StateMap::new();
     let mut work_list = VecDeque::new();
 
@@ -188,7 +208,7 @@ fn analyze_forward<T: TransferFunctions>(
         let block = &func.basic_blocks[&label];
         let post = execute_block_forward(transfer, block, pre);
 
-        for succ in block_successors(block) {
+        for succ in block_successors(block, fallthrough.get(&label).copied()) {
             if let Some(succ_state) = state_map.get_mut(&succ) {
                 if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
                     work_list.push_back(succ);

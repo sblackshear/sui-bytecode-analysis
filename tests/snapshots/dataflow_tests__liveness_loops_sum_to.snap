@@ -4,15 +4,15 @@ expression: format_liveness(func)
 ---
 Function: sum_to
   LBL_0:
-    live: []
+    live: [0]
       reg_0 : u64 = Immediate(0u64)
-    live: []
+    live: [0]
       lcl_1 = reg_0 : u64
-    live: []
+    live: [0, 1]
       reg_1 : u64 = Immediate(0u64)
-    live: []
+    live: [0, 1]
       lcl_2 = reg_1 : u64
-    live: []
+    live: [0, 1, 2]
   LBL_4:
     live: [0, 1, 2]
       reg_2 : u64 = Copy(lcl_1)
