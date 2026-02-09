@@ -10,8 +10,7 @@
 //! * `Formal(0)` — the first parameter
 //! * `Formal(0).x` — field `x` of the first parameter
 //! * `Local(3).value` — the `value` field of local variable 3
-//! * `Formal(1)/dyn(U64)` — a dynamic field with key type `u64` on the second
-//!   parameter
+//! * `Formal(1)/{_}` — a dynamic field child of the second parameter
 //! * `CallReturn{B0,3,0}` — the first return value from the call at block 0,
 //!   instruction 3
 //!
@@ -24,12 +23,9 @@
 //! * Sui dynamic field offsets are supported
 //! * `CallReturn` roots for tracking intraprocedural call-return values
 
-use move_binary_format::normalized;
 use move_stackless_bytecode_2::ast::Label;
 use move_symbol_pool::Symbol;
 use std::fmt;
-
-type Type = normalized::Type<Symbol>;
 
 /// Index of a local variable or function parameter.
 pub type TempIndex = usize;
@@ -57,6 +53,14 @@ pub enum Root {
         /// Which return value (0 for single-return calls).
         return_idx: usize,
     },
+    /// Value freshly constructed by a Pack instruction at a specific site.
+    /// Used to track locally allocated objects through ownership flows.
+    Pack {
+        /// Basic block label of the Pack site.
+        label: Label,
+        /// Instruction index within the block.
+        instr_idx: usize,
+    },
 }
 
 /// Offset of an access path.
@@ -71,29 +75,21 @@ pub enum Offset {
     /// Unknown index into a vector.
     VectorIndex,
 
-    /// Access through a Sui dynamic field. The key describes the kind of
-    /// dynamic field and the type used to look it up.
-    DynamicField(DynamicFieldKey),
-}
-
-/// Describes the kind and key type of a Sui dynamic field access.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DynamicFieldKey {
-    /// Whether this is a dynamic field (value inline) or dynamic object field
-    /// (value is a separate object).
-    pub kind: DynamicFieldKind,
-    /// The Move type of the dynamic field key.
-    pub key_type: Type,
-}
-
-/// The kind of a Sui dynamic field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DynamicFieldKind {
-    /// `sui::dynamic_field::Field<K, V>` — value stored inline.
+    /// Access through a `0x2::dynamic_field` operation. The specific child
+    /// is not statically known. Further field refinement past this offset
+    /// is meaningless.
     DynamicField,
-    /// `sui::dynamic_object_field::Wrapper<K>` — value stored as a separate
-    /// object.
-    DynamicObject,
+
+    /// Access through a `0x2::dynamic_object_field` operation. The specific
+    /// child is not statically known. Further field refinement past this
+    /// offset is meaningless.
+    DynamicObjectField,
+
+    /// Wildcard representing "some field" within a container whose identity
+    /// is not statically known (e.g., a field within a dynamic child).
+    /// Used to distinguish mutating the container itself vs. mutating
+    /// fields within it.
+    Wildcard,
 }
 
 /// A unique identifier for a memory cell: a root followed by zero or more
@@ -151,6 +147,16 @@ impl Root {
     pub fn is_call_return(&self) -> bool {
         matches!(self, Self::CallReturn { .. })
     }
+
+    /// Create a `Root` for a freshly packed value at a specific site.
+    pub fn pack(label: Label, instr_idx: usize) -> Self {
+        Root::Pack { label, instr_idx }
+    }
+
+    /// Return `true` if this root is a packed value.
+    pub fn is_pack(&self) -> bool {
+        matches!(self, Self::Pack { .. })
+    }
 }
 
 // =================================================================================================
@@ -167,20 +173,37 @@ impl Offset {
         Self::VectorIndex
     }
 
-    /// Create a dynamic field offset.
-    pub fn dynamic_field(kind: DynamicFieldKind, key_type: Type) -> Self {
-        Self::DynamicField(DynamicFieldKey { kind, key_type })
+    /// Create a dynamic field offset (`0x2::dynamic_field`).
+    pub fn dynamic_field() -> Self {
+        Self::DynamicField
+    }
+
+    /// Create a dynamic object field offset (`0x2::dynamic_object_field`).
+    pub fn dynamic_object_field() -> Self {
+        Self::DynamicObjectField
+    }
+
+    /// Create a wildcard offset representing "some field" within a container.
+    pub fn wildcard() -> Self {
+        Self::Wildcard
     }
 
     /// Return `true` if this offset is the same in all concrete executions.
     ///
     /// Field offsets are statically known (they select a fixed member).
-    /// Vector indices and dynamic fields are not.
+    /// Vector indices, dynamic field offsets, and wildcards are not.
     pub fn is_statically_known(&self) -> bool {
         match self {
             Self::Field(_) => true,
-            Self::VectorIndex | Self::DynamicField(_) => false,
+            Self::VectorIndex | Self::DynamicField | Self::DynamicObjectField | Self::Wildcard => {
+                false
+            }
         }
+    }
+
+    /// Return `true` if this is a dynamic field or dynamic object field offset.
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::DynamicField | Self::DynamicObjectField)
     }
 }
 
@@ -234,6 +257,23 @@ impl AccessPath {
     pub fn is_statically_known(&self) -> bool {
         self.offsets.iter().all(|o| o.is_statically_known())
     }
+
+    /// Strip the last offset from this path and append `child_offset`.
+    ///
+    /// Used for dynamic field operations where the UID alias (e.g.
+    /// `Formal(0).id`) should become the parent's dynamic child
+    /// (`Formal(0)/{_}`).
+    ///
+    /// If the path has no offsets, `child_offset` is simply appended.
+    pub fn to_parent_dynamic_child(&self, child_offset: Offset) -> Self {
+        let mut offsets = self.offsets.clone();
+        offsets.pop();
+        offsets.push(child_offset);
+        AccessPath {
+            root: self.root.clone(),
+            offsets,
+        }
+    }
 }
 
 // =================================================================================================
@@ -259,6 +299,7 @@ impl fmt::Display for Root {
                 instr_idx,
                 return_idx,
             } => write!(f, "CallReturn{{B{},{},{}}}", label, instr_idx, return_idx),
+            Self::Pack { label, instr_idx } => write!(f, "Pack{{B{},{}}}", label, instr_idx),
         }
     }
 }
@@ -268,18 +309,9 @@ impl fmt::Display for Offset {
         match self {
             Self::Field(name) => write!(f, ".{}", name),
             Self::VectorIndex => f.write_str("[_]"),
-            Self::DynamicField(key) => write!(f, "{}", key),
+            Self::DynamicField | Self::DynamicObjectField => f.write_str("/{_}"),
+            Self::Wildcard => f.write_str("/*"),
         }
-    }
-}
-
-impl fmt::Display for DynamicFieldKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.kind {
-            DynamicFieldKind::DynamicField => "dyn",
-            DynamicFieldKind::DynamicObject => "dyn_obj",
-        };
-        write!(f, "/{}({:?})", kind, self.key_type)
     }
 }
 
@@ -372,13 +404,8 @@ mod tests {
     fn test_offset_is_statically_known() {
         assert!(Offset::field(sym("x")).is_statically_known());
         assert!(!Offset::vector_index().is_statically_known());
-        assert!(
-            !Offset::dynamic_field(DynamicFieldKind::DynamicField, Type::U64).is_statically_known()
-        );
-        assert!(
-            !Offset::dynamic_field(DynamicFieldKind::DynamicObject, Type::Address)
-                .is_statically_known()
-        );
+        assert!(!Offset::dynamic_field().is_statically_known());
+        assert!(!Offset::dynamic_object_field().is_statically_known());
     }
 
     #[test]
@@ -436,14 +463,11 @@ mod tests {
         );
         assert!(!ap2.is_statically_known());
 
-        let ap3 = AccessPath::new(
-            Root::formal(0),
-            vec![Offset::dynamic_field(
-                DynamicFieldKind::DynamicField,
-                Type::U64,
-            )],
-        );
+        let ap3 = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field()]);
         assert!(!ap3.is_statically_known());
+
+        let ap4 = AccessPath::new(Root::formal(0), vec![Offset::dynamic_object_field()]);
+        assert!(!ap4.is_statically_known());
     }
 
     #[test]
@@ -511,42 +535,23 @@ mod tests {
 
     #[test]
     fn test_dynamic_field_display() {
-        let ap = AccessPath::new(
-            Root::formal(0),
-            vec![Offset::dynamic_field(
-                DynamicFieldKind::DynamicField,
-                Type::U64,
-            )],
-        );
-        let s = format!("{}", ap);
-        assert!(s.contains("dyn"));
-        assert!(s.contains("U64"));
+        let ap = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field()]);
+        assert_eq!(format!("{}", ap), "Formal(0)/{_}");
     }
 
     #[test]
     fn test_dynamic_object_field_display() {
-        let ap = AccessPath::new(
-            Root::formal(0),
-            vec![Offset::dynamic_field(
-                DynamicFieldKind::DynamicObject,
-                Type::Address,
-            )],
-        );
-        let s = format!("{}", ap);
-        assert!(s.contains("dyn_obj"));
-        assert!(s.contains("Address"));
+        let ap = AccessPath::new(Root::formal(0), vec![Offset::dynamic_object_field()]);
+        assert_eq!(format!("{}", ap), "Formal(0)/{_}");
     }
 
     #[test]
     fn test_struct_field_then_dynamic_field() {
         let ap = AccessPath::new(
             Root::formal(0),
-            vec![
-                Offset::field(sym("id")),
-                Offset::dynamic_field(DynamicFieldKind::DynamicField, Type::U64),
-            ],
+            vec![Offset::field(sym("id")), Offset::dynamic_field()],
         );
-        assert_eq!(format!("{}", ap), "Formal(0).id/dyn(U64)");
+        assert_eq!(format!("{}", ap), "Formal(0).id/{_}");
         assert!(!ap.is_statically_known());
     }
 
@@ -576,5 +581,35 @@ mod tests {
         set.insert(Root::formal(0));
         set.insert(Root::call_return(1, 2, 0));
         assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn test_pack_root_constructors_and_predicates() {
+        let pack = Root::pack(0, 3);
+        assert!(pack.is_pack());
+        assert!(!pack.is_formal());
+        assert!(!pack.is_local());
+        assert!(!pack.is_return());
+        assert!(!pack.is_call_return());
+    }
+
+    #[test]
+    fn test_pack_display() {
+        let pack = Root::pack(2, 5);
+        assert_eq!(format!("{}", pack), "Pack{B2,5}");
+    }
+
+    #[test]
+    fn test_pack_ordering() {
+        let p1 = Root::pack(0, 1);
+        let p2 = Root::pack(0, 2);
+        assert!(p1 < p2);
+    }
+
+    #[test]
+    fn test_pack_access_path() {
+        let ap = AccessPath::new(Root::pack(1, 0), vec![Offset::field(sym("id"))]);
+        assert_eq!(format!("{}", ap), "Pack{B1,0}.id");
+        assert!(ap.root().is_pack());
     }
 }

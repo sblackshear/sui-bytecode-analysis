@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
     call_graph::CallGraph,
     corpus::{PackageDir, discover_packages, load_modules},
-    dataflow::analyses::{liveness, reaching_defs},
+    dataflow::analyses::{liveness, reaching_defs, write_set},
     entrypoints, object_metadata,
 };
 
@@ -252,6 +252,19 @@ struct DataflowStats {
 }
 
 fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
+    // Build a map of (module_name, func_name) → num_params from compiled modules.
+    let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for module in modules {
+        let self_id = module.self_id();
+        let module_name = self_id.name().to_string();
+        for func_def in module.function_defs() {
+            let handle = module.function_handle_at(func_def.function);
+            let func_name = module.identifier_at(handle.name).to_string();
+            let sig = module.signature_at(handle.parameters);
+            param_counts.insert((module_name.clone(), func_name), sig.0.len());
+        }
+    }
+
     let address_map = BTreeMap::new();
     let config = ModelConfig {
         allow_missing_dependencies: true,
@@ -281,9 +294,9 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
     };
 
     for package in &stackless.packages {
-        for (_module_name, module) in &package.modules {
+        for (module_name, module) in &package.modules {
             stats.modules += 1;
-            for (_func_name, func) in &module.functions {
+            for (func_name, func) in &module.functions {
                 stats.functions += 1;
 
                 if func.basic_blocks.is_empty() {
@@ -296,6 +309,12 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
 
                 let num_locals = reaching_defs::count_locals(func);
                 let _reaching_result = reaching_defs::analyze(func, num_locals);
+
+                let num_params = param_counts
+                    .get(&(module_name.to_string(), func_name.to_string()))
+                    .copied()
+                    .unwrap_or(0);
+                let _write_set_result = write_set::analyze(func, num_params);
             }
         }
     }

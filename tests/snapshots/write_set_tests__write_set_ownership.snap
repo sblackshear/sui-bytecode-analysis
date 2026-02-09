@@ -3,9 +3,9 @@ source: tests/write_set_tests.rs
 expression: "format_module(&bytecode, &param_counts, \"ownership\")"
 ---
 Function: ownership::create_and_share (1 params)
-  writes: {Formal(0): Tracked}
+  writes: {Formal(0): Tracked, Pack{B0,3}: Tracked}
   ownership_flows:
-    Shared: {}
+    Shared: {Pack{B0,3}: Tracked}
 
 Function: ownership::do_freeze (1 params)
   writes: {Formal(0): Tracked}
@@ -26,3 +26,8 @@ Function: ownership::do_transfer (2 params)
   writes: {Formal(0): Tracked, Formal(1): Tracked}
   ownership_flows:
     Owned: {Formal(0): Tracked}
+
+Function: ownership::pack_and_wrap_share (1 params)
+  writes: {Formal(0): Tracked, Pack{B0,8}: Tracked}
+  ownership_flows:
+    Shared: {Pack{B0,8}: Tracked}

@@ -295,8 +295,8 @@ impl WriteSet {
         lhs: &[Register],
         op: &DataOp,
         args: &[Trivial],
-        _label: Label,
-        _idx: usize,
+        label: Label,
+        idx: usize,
     ) {
         match op {
             // ── Field borrowing ─────────────────────────────────────
@@ -308,9 +308,24 @@ impl WriteSet {
                     let extended: AliasSet = base_aliases
                         .iter()
                         .map(|ap| {
-                            let mut ext = ap.clone();
-                            ext.add_offset(Offset::field(field_name));
-                            ext
+                            match ap.offsets().last() {
+                                // If path ends with wildcard, keep it as wildcard.
+                                Some(Offset::Wildcard) => ap.clone(),
+                                // If path ends with VectorIndex (vec[_]), replace with
+                                // wildcard (vec[_]/*) to indicate "some field within
+                                // some element" since we don't know which element.
+                                Some(Offset::VectorIndex) => {
+                                    let mut ext = ap.clone();
+                                    ext.add_offset(Offset::wildcard());
+                                    ext
+                                }
+                                // Otherwise, add the specific field offset.
+                                _ => {
+                                    let mut ext = ap.clone();
+                                    ext.add_offset(Offset::field(field_name));
+                                    ext
+                                }
+                            }
                         })
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
@@ -385,9 +400,16 @@ impl WriteSet {
                 }
             }
 
-            // ── Pack / PackVariant: fresh value, no formal aliases ──
+            // ── Pack / PackVariant: fresh value with Pack root ──────
             DataOp::Pack(_) | DataOp::PackVariant(_) => {
-                for r in lhs {
+                if let Some(r) = lhs.first() {
+                    let pack_root = Root::pack(label, idx);
+                    state.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
+                }
+                for r in lhs.iter().skip(1) {
                     state.reg_aliases.insert(r.name, AliasSet::default());
                 }
             }
@@ -421,6 +443,11 @@ impl WriteSet {
         label: Label,
         idx: usize,
     ) {
+        // ── Dynamic field calls are treated as special instructions ────────
+        if self.handle_dynamic_field_call(state, lhs, target, args, label, idx) {
+            return;
+        }
+
         // 1. Conservative write handling: for each arg that is by-value or
         //    &mut, add its aliases to the write set (the callee may write
         //    through it).
@@ -453,6 +480,83 @@ impl WriteSet {
             state
                 .reg_aliases
                 .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+        }
+    }
+
+    /// Handle calls to `0x2::dynamic_field` and `0x2::dynamic_object_field`
+    /// `{add, remove, remove_if_exists, borrow_mut}` as special instructions
+    /// rather than generic calls.
+    ///
+    /// Returns `true` if the call was handled (caller should not fall through
+    /// to conservative handling).
+    fn handle_dynamic_field_call(
+        &self,
+        state: &mut WriteSetState,
+        lhs: &[Register],
+        target: &(normalized::ModuleId<Symbol>, Symbol),
+        args: &[Trivial],
+        label: Label,
+        idx: usize,
+    ) -> bool {
+        if target.0.address != self.sui_addr {
+            return false;
+        }
+
+        let child_offset = match target.0.name.as_str() {
+            "dynamic_field" => Offset::dynamic_field(),
+            "dynamic_object_field" => Offset::dynamic_object_field(),
+            _ => return false,
+        };
+
+        let fn_name = target.1.as_str();
+        match fn_name {
+            // add(&mut UID, Name, Value)
+            // remove(&mut UID, Name) -> Value
+            // remove_if_exists(&mut UID, Name) -> Option<Value>
+            // internal_add, internal_remove (dynamic_object_field only)
+            //   Write: parent/{_} or parent/{_obj}
+            "add" | "remove" | "remove_if_exists" | "internal_add" | "internal_remove" => {
+                if let Some(uid_arg) = args.first() {
+                    let uid_aliases = resolve_trivial(state, uid_arg);
+                    let parent_dynamic: AliasSet = uid_aliases
+                        .iter()
+                        .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
+                        .collect();
+                    record_writes(&mut state.writes, &parent_dynamic);
+                }
+                // Assign CallReturn roots to return registers (remove/remove_if_exists).
+                for (return_idx, r) in lhs.iter().enumerate() {
+                    let cr_root = Root::call_return(label, idx, return_idx);
+                    state
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                }
+                true
+            }
+
+            // borrow_mut(&mut UID, Name) -> &mut Value
+            // internal_borrow_mut (dynamic_object_field only)
+            //   Return ref aliases parent/{_}/* or parent/{_obj}/*
+            //   (wildcard represents "some field within the child")
+            "borrow_mut" | "internal_borrow_mut" => {
+                if let Some(uid_arg) = args.first() {
+                    let uid_aliases = resolve_trivial(state, uid_arg);
+                    let parent_dynamic: AliasSet = uid_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut path = ap.to_parent_dynamic_child(child_offset.clone());
+                            path.add_offset(Offset::wildcard());
+                            path
+                        })
+                        .collect();
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, parent_dynamic);
+                    }
+                }
+                true
+            }
+
+            _ => false,
         }
     }
 }
@@ -1152,7 +1256,7 @@ mod tests {
     #[test]
     fn test_pack_produces_fresh_value() {
         // fun test() { let s = Pack(MyStruct, [...]); }
-        // Pack result should not alias any formal.
+        // Pack result should get a Pack root, not alias any formal.
         let struct_ref = Box::new(normalized::StructRef {
             struct_: Rc::new(normalized::Struct {
                 defining_module: normalized::ModuleId {
@@ -1183,7 +1287,72 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 0);
+        // No writes (the packed value is never passed by-value to a call)
         assert!(summary.writes.is_empty());
+    }
+
+    #[test]
+    fn test_pack_then_share() {
+        // fun test() {
+        //   let obj = Pack(MyStruct, [...]);     // Pack{B0,0}
+        //   transfer::share_object(obj);
+        // }
+        // Pack{B0,0} should appear in ownership_flows[Shared]
+        let struct_ref = Box::new(normalized::StructRef {
+            struct_: Rc::new(normalized::Struct {
+                defining_module: normalized::ModuleId {
+                    address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                    name: sym("mod"),
+                },
+                name: sym("MyStruct"),
+                abilities: move_binary_format::file_format::AbilitySet::EMPTY,
+                type_parameters: vec![],
+                fields: normalized::Fields(Default::default()),
+            }),
+            type_arguments: Rc::new(vec![]),
+        });
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Pack(MyStruct, [...])
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Data {
+                            op: DataOp::Pack(struct_ref),
+                            args: vec![trivial_imm()],
+                        },
+                    },
+                    // store to local so we can pass to share
+                    Instruction::StoreLoc {
+                        loc: 0,
+                        value: trivial_reg(0),
+                    },
+                    // r1 = load local 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    // transfer::share_object(r1)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("share_object")),
+                            args: vec![trivial_reg(1)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 0);
+        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let pack_path = AccessPath::new_root(Root::pack(0, 0));
+        assert!(shared_trie.get_access_path(&pack_path).is_some());
     }
 
     #[test]
