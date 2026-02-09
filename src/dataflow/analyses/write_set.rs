@@ -1,0 +1,1249 @@
+// Copyright (c) The Move Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Intraprocedural write-set analysis.
+//!
+//! Computes a **function summary** that records:
+//! 1. What access paths (relative to formals or call-return roots) are written.
+//! 2. What access paths flow into Sui ownership functions (transfer, share,
+//!    freeze, etc.).
+//!
+//! Uses conservative call handling: assumes all by-value and `&mut` arguments
+//! to unknown callees may be written entirely. Values returned from calls get
+//! fresh `CallReturn` roots so we can trace what happens to them.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use move_binary_format::normalized;
+use move_core_types::account_address::AccountAddress;
+use move_symbol_pool::Symbol;
+
+use move_stackless_bytecode_2::ast::{
+    DataOp, Function, Instruction, Label, LocalId, LocalOp, RValue, RegId, Register, Trivial,
+};
+
+use crate::access_path::{AccessPath, Offset, Root};
+use crate::access_path_trie::AccessPathTrie;
+use crate::dataflow::analysis::{StateMap, TransferFunctions};
+use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
+use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
+
+type Type = normalized::Type<Symbol>;
+
+// =============================================================================
+// Tracked marker domain
+
+/// Marker that an access path has been observed at a tracked program point.
+///
+/// Acts as a unit domain: `join` is identity (always `Unchanged`) since the
+/// mere presence of a path in the trie is what matters.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tracked;
+
+impl AbstractDomain for Tracked {
+    fn join(&mut self, _other: &Self) -> JoinResult {
+        JoinResult::Unchanged
+    }
+}
+
+// =============================================================================
+// Alias set
+
+/// A set of access paths that a register or local may point to.
+pub type AliasSet = SetDomain<AccessPath>;
+
+// =============================================================================
+// WriteSetState
+
+/// The abstract state for the write-set analysis.
+///
+/// Tracks alias sets for locals and registers, accumulated writes, and
+/// ownership flows.
+#[derive(Clone, Debug)]
+pub struct WriteSetState {
+    /// Alias set for each local variable.
+    pub local_aliases: MapDomain<LocalId, AliasSet>,
+    /// Alias set for each register.
+    pub reg_aliases: MapDomain<RegId, AliasSet>,
+    /// Access paths written so far.
+    pub writes: AccessPathTrie<Tracked>,
+    /// Access paths flowing into each ownership category.
+    pub ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+}
+
+impl Default for WriteSetState {
+    fn default() -> Self {
+        Self {
+            local_aliases: MapDomain::default(),
+            reg_aliases: MapDomain::default(),
+            writes: AccessPathTrie::new(),
+            ownership_flows: BTreeMap::new(),
+        }
+    }
+}
+
+impl PartialEq for WriteSetState {
+    fn eq(&self, other: &Self) -> bool {
+        self.local_aliases == other.local_aliases
+            && self.reg_aliases == other.reg_aliases
+            && self.writes == other.writes
+            && self.ownership_flows == other.ownership_flows
+    }
+}
+
+impl Eq for WriteSetState {}
+
+impl AbstractDomain for WriteSetState {
+    fn join(&mut self, other: &Self) -> JoinResult {
+        let mut changed = self.local_aliases.join(&other.local_aliases);
+        changed = changed.combine(self.reg_aliases.join(&other.reg_aliases));
+        changed = changed.combine(self.writes.join(&other.writes));
+        // Join ownership flows pointwise.
+        for (ownership, other_trie) in &other.ownership_flows {
+            match self.ownership_flows.get_mut(ownership) {
+                Some(my_trie) => {
+                    changed = changed.combine(my_trie.join(other_trie));
+                }
+                None => {
+                    self.ownership_flows
+                        .insert(*ownership, other_trie.clone());
+                    changed = JoinResult::Changed;
+                }
+            }
+        }
+        changed
+    }
+}
+
+// =============================================================================
+// Initial state
+
+/// Create the initial state for a function with `num_params` parameters.
+///
+/// Each parameter `i` gets an alias set `{ Formal(i) }`.
+pub fn initial_state(num_params: usize) -> WriteSetState {
+    let mut state = WriteSetState::default();
+    for i in 0..num_params {
+        state.local_aliases.insert(
+            i,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(i))),
+        );
+    }
+    state
+}
+
+// =============================================================================
+// Resolve helpers
+
+/// Resolve a `Trivial` operand to its alias set.
+///
+/// - `Trivial::Register(r)` → look up `reg_aliases[r.name]`
+/// - `Trivial::Immediate(_)` → empty set (constants don't alias formals)
+fn resolve_trivial(state: &WriteSetState, t: &Trivial) -> AliasSet {
+    match t {
+        Trivial::Register(r) => state
+            .reg_aliases
+            .get(&r.name)
+            .cloned()
+            .unwrap_or_default(),
+        Trivial::Immediate(_) => AliasSet::default(),
+    }
+}
+
+/// Check if a type is a mutable reference.
+fn is_mut_ref(ty: &Type) -> bool {
+    matches!(ty, Type::Reference(true, _))
+}
+
+/// Check if a type is by-value (not a reference).
+fn is_by_value(ty: &Type) -> bool {
+    !matches!(ty, Type::Reference(_, _))
+}
+
+/// Record writes for a set of access paths into the trie.
+fn record_writes(writes: &mut AccessPathTrie<Tracked>, aliases: &AliasSet) {
+    for ap in aliases.iter() {
+        let strong = ap.is_statically_known();
+        writes.update_access_path(ap.clone(), Tracked, strong);
+    }
+}
+
+/// Record writes for aliases extended by an offset.
+fn record_writes_with_offset(
+    writes: &mut AccessPathTrie<Tracked>,
+    aliases: &AliasSet,
+    offset: Offset,
+) {
+    for ap in aliases.iter() {
+        let mut extended = ap.clone();
+        extended.add_offset(offset.clone());
+        let strong = extended.is_statically_known();
+        writes.update_access_path(extended, Tracked, strong);
+    }
+}
+
+/// Record ownership flows for aliases.
+fn record_ownership_flow(
+    ownership_flows: &mut BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+    ownership: Ownership,
+    aliases: &AliasSet,
+) {
+    let trie = ownership_flows.entry(ownership).or_default();
+    for ap in aliases.iter() {
+        let strong = ap.is_statically_known();
+        trie.update_access_path(ap.clone(), Tracked, strong);
+    }
+}
+
+// =============================================================================
+// Transfer functions
+
+/// Write-set transfer functions (forward analysis).
+pub struct WriteSet {
+    /// Current block label — set by the analysis driver before processing
+    /// each block.
+    current_label: std::cell::Cell<Label>,
+    /// The Sui framework address (0x2), cached.
+    sui_addr: AccountAddress,
+}
+
+impl WriteSet {
+    pub fn new() -> Self {
+        Self {
+            current_label: std::cell::Cell::new(0),
+            sui_addr: sui_addr(),
+        }
+    }
+}
+
+impl TransferFunctions for WriteSet {
+    type State = WriteSetState;
+    const BACKWARD: bool = false;
+
+    fn execute(&self, state: &mut Self::State, instr: &Instruction, idx: usize) {
+        let label = self.current_label.get();
+
+        match instr {
+            // ── StoreLoc { loc, value } ─────────────────────────────────
+            // local_aliases[loc] = resolve(value)
+            Instruction::StoreLoc { loc, value } => {
+                let aliases = resolve_trivial(state, value);
+                state.local_aliases.insert(*loc, aliases);
+            }
+
+            // ── AssignReg { lhs, rhs } ─────────────────────────────────
+            Instruction::AssignReg { lhs, rhs } => {
+                match rhs {
+                    // Load from local: reg_aliases[r] = local_aliases[loc]
+                    RValue::Local {
+                        op: LocalOp::Move | LocalOp::Copy | LocalOp::Borrow(_),
+                        arg,
+                    } => {
+                        let aliases = state
+                            .local_aliases
+                            .get(arg)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(r) = lhs.first() {
+                            state.reg_aliases.insert(r.name, aliases);
+                        }
+                    }
+
+                    // Trivial passthrough
+                    RValue::Trivial(t) => {
+                        let aliases = resolve_trivial(state, t);
+                        if let Some(r) = lhs.first() {
+                            state.reg_aliases.insert(r.name, aliases);
+                        }
+                    }
+
+                    // Constant: fresh, no aliases
+                    RValue::Constant(_) => {
+                        if let Some(r) = lhs.first() {
+                            state.reg_aliases.insert(r.name, AliasSet::default());
+                        }
+                    }
+
+                    // Data operations
+                    RValue::Data { op, args } => {
+                        self.handle_data_op(state, lhs, op, args, label, idx);
+                    }
+
+                    // Call
+                    RValue::Call { target, args } => {
+                        self.handle_call(state, lhs, target, args, label, idx);
+                    }
+
+                    // Primitive arithmetic/logical: fresh values, no aliases
+                    RValue::Primitive { .. } => {
+                        for r in lhs {
+                            state.reg_aliases.insert(r.name, AliasSet::default());
+                        }
+                    }
+                }
+            }
+
+            // ── Drop ────────────────────────────────────────────────────
+            Instruction::Drop(reg) => {
+                state.reg_aliases.remove(&reg.name);
+            }
+
+            // Other instructions (Jump, JumpIf, Return, Abort, Nop,
+            // VariantSwitch, NotImplemented) don't affect aliases or writes.
+            _ => {}
+        }
+    }
+}
+
+impl WriteSet {
+    /// Handle `DataOp` instructions.
+    fn handle_data_op(
+        &self,
+        state: &mut WriteSetState,
+        lhs: &[Register],
+        op: &DataOp,
+        args: &[Trivial],
+        _label: Label,
+        _idx: usize,
+    ) {
+        match op {
+            // ── Field borrowing ─────────────────────────────────────
+            // reg_aliases[r] = { ap + .field | ap in resolve(base) }
+            DataOp::MutBorrowField(field_ref) | DataOp::ImmBorrowField(field_ref) => {
+                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
+                    let base_aliases = resolve_trivial(state, base);
+                    let field_name = field_ref.field.name;
+                    let extended: AliasSet = base_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut ext = ap.clone();
+                            ext.add_offset(Offset::field(field_name));
+                            ext
+                        })
+                        .collect();
+                    state.reg_aliases.insert(r.name, extended);
+                }
+            }
+
+            // ── WriteRef: WRITE target ──────────────────────────────
+            DataOp::WriteRef => {
+                if let Some(target) = args.first() {
+                    let target_aliases = resolve_trivial(state, target);
+                    record_writes(&mut state.writes, &target_aliases);
+                }
+            }
+
+            // ── ReadRef: pass through aliases ───────────────────────
+            DataOp::ReadRef => {
+                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
+                    let aliases = resolve_trivial(state, base);
+                    state.reg_aliases.insert(r.name, aliases);
+                }
+            }
+
+            // ── FreezeRef: pass through aliases ─────────────────────
+            DataOp::FreezeRef => {
+                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
+                    let aliases = resolve_trivial(state, base);
+                    state.reg_aliases.insert(r.name, aliases);
+                }
+            }
+
+            // ── VecMutBorrow: reg = { ap + [_] | ap in resolve(vec) }
+            DataOp::VecMutBorrow(_) => {
+                if let (Some(r), Some(vec_arg)) = (lhs.first(), args.first()) {
+                    let vec_aliases = resolve_trivial(state, vec_arg);
+                    let extended: AliasSet = vec_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut ext = ap.clone();
+                            ext.add_offset(Offset::vector_index());
+                            ext
+                        })
+                        .collect();
+                    state.reg_aliases.insert(r.name, extended);
+                }
+            }
+
+            // ── VecImmBorrow: similar but immutable ─────────────────
+            DataOp::VecImmBorrow(_) => {
+                if let (Some(r), Some(vec_arg)) = (lhs.first(), args.first()) {
+                    let vec_aliases = resolve_trivial(state, vec_arg);
+                    let extended: AliasSet = vec_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut ext = ap.clone();
+                            ext.add_offset(Offset::vector_index());
+                            ext
+                        })
+                        .collect();
+                    state.reg_aliases.insert(r.name, extended);
+                }
+            }
+
+            // ── VecPushBack / VecPopBack / VecSwap: WRITE vec[_] ───
+            DataOp::VecPushBack(_) | DataOp::VecPopBack(_) | DataOp::VecSwap(_) => {
+                if let Some(vec_arg) = args.first() {
+                    let vec_aliases = resolve_trivial(state, vec_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &vec_aliases,
+                        Offset::vector_index(),
+                    );
+                }
+            }
+
+            // ── Pack / PackVariant: fresh value, no formal aliases ──
+            DataOp::Pack(_) | DataOp::PackVariant(_) => {
+                for r in lhs {
+                    state.reg_aliases.insert(r.name, AliasSet::default());
+                }
+            }
+
+            // ── Unpack / UnpackVariant*: destructures → fresh values
+            DataOp::Unpack(_)
+            | DataOp::UnpackVariant(_)
+            | DataOp::UnpackVariantImmRef(_)
+            | DataOp::UnpackVariantMutRef(_) => {
+                for r in lhs {
+                    state.reg_aliases.insert(r.name, AliasSet::default());
+                }
+            }
+
+            // ── VecPack / VecUnpack / VecLen: fresh values ──────────
+            DataOp::VecPack(_) | DataOp::VecUnpack(_) | DataOp::VecLen(_) => {
+                for r in lhs {
+                    state.reg_aliases.insert(r.name, AliasSet::default());
+                }
+            }
+        }
+    }
+
+    /// Handle call instructions with conservative intraprocedural semantics.
+    fn handle_call(
+        &self,
+        state: &mut WriteSetState,
+        lhs: &[Register],
+        target: &(normalized::ModuleId<Symbol>, Symbol),
+        args: &[Trivial],
+        label: Label,
+        idx: usize,
+    ) {
+        // 1. Conservative write handling: for each arg that is by-value or
+        //    &mut, add its aliases to the write set (the callee may write
+        //    through it).
+        for arg in args {
+            if let Trivial::Register(r) = arg {
+                let ty: &Type = &r.ty;
+                if is_by_value(ty) || is_mut_ref(ty) {
+                    let aliases = state
+                        .reg_aliases
+                        .get(&r.name)
+                        .cloned()
+                        .unwrap_or_default();
+                    record_writes(&mut state.writes, &aliases);
+                }
+            }
+        }
+
+        // 2. Check if target matches a transfer spec → record ownership flow.
+        if target.0.address == self.sui_addr && target.0.name.as_str() == "transfer" {
+            let fn_name = target.1.as_str();
+            for spec in TRANSFER_SPECS {
+                if fn_name == spec.name {
+                    if let Some(arg) = args.get(spec.arg_index) {
+                        let aliases = resolve_trivial(state, arg);
+                        record_ownership_flow(
+                            &mut state.ownership_flows,
+                            spec.ownership,
+                            &aliases,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Assign fresh CallReturn roots to each return register.
+        for (return_idx, r) in lhs.iter().enumerate() {
+            let cr_root = Root::call_return(label, idx, return_idx);
+            state.reg_aliases.insert(
+                r.name,
+                SetDomain::singleton(AccessPath::new_root(cr_root)),
+            );
+        }
+    }
+}
+
+// =============================================================================
+// Function summary
+
+/// The result of analyzing a single function.
+#[derive(Clone, Debug)]
+pub struct FunctionSummary {
+    /// Access paths that the function may write.
+    pub writes: AccessPathTrie<Tracked>,
+    /// Access paths flowing into each ownership function category.
+    pub ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+}
+
+impl fmt::Display for FunctionSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "  writes: {}", self.writes)?;
+        if self.ownership_flows.is_empty() {
+            writeln!(f, "  ownership_flows: {{}}")?;
+        } else {
+            writeln!(f, "  ownership_flows:")?;
+            for (ownership, trie) in &self.ownership_flows {
+                writeln!(f, "    {}: {}", ownership, trie)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// =============================================================================
+// Analysis entry point
+
+/// Run the write-set analysis on a single function.
+///
+/// `num_params` is the number of formal parameters (locals 0..num_params are
+/// treated as formals).
+pub fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
+    let transfer = WriteSet::new();
+    let init = initial_state(num_params);
+
+    // We need to manually drive the fixpoint because the transfer function
+    // needs the current label (for CallReturn roots).
+    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use std::collections::VecDeque;
+
+    let fallthrough = compute_fallthrough_map(func);
+    let mut state_map: StateMap<WriteSetState> = StateMap::new();
+    let mut work_list = VecDeque::new();
+
+    let bottom = WriteSetState::default();
+    for &label in func.basic_blocks.keys() {
+        let pre = if label == func.entry_label {
+            init.clone()
+        } else {
+            bottom.clone()
+        };
+        state_map.insert(
+            label,
+            BlockState {
+                pre: pre.clone(),
+                post: pre,
+            },
+        );
+    }
+    work_list.push_back(func.entry_label);
+    for &label in func.basic_blocks.keys() {
+        if !work_list.contains(&label) {
+            work_list.push_back(label);
+        }
+    }
+
+    while let Some(label) = work_list.pop_front() {
+        transfer.current_label.set(label);
+        let pre = state_map[&label].pre.clone();
+        let block = &func.basic_blocks[&label];
+
+        let mut state = pre;
+        for (idx, instr) in block.instructions.iter().enumerate() {
+            transfer.execute(&mut state, instr, idx);
+        }
+        let post = state;
+
+        for succ in block_successors(block, fallthrough.get(&label).copied()) {
+            if let Some(succ_state) = state_map.get_mut(&succ) {
+                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
+                    work_list.push_back(succ);
+                }
+            }
+        }
+        state_map.get_mut(&label).unwrap().post = post;
+    }
+
+    // Extract summary: merge the post-states of all exit blocks.
+    let mut writes = AccessPathTrie::new();
+    let mut ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>> = BTreeMap::new();
+
+    for (_label, block) in &func.basic_blocks {
+        let is_exit = matches!(
+            block.instructions.last(),
+            Some(Instruction::Return(_) | Instruction::Abort(_))
+        );
+        if !is_exit {
+            continue;
+        }
+    }
+
+    // Actually, writes and ownership_flows accumulate monotonically through
+    // the analysis (they only grow). So we can just take them from any
+    // post-state of an exit block, or more simply, merge all post-states.
+    for (_label, bs) in &state_map {
+        writes.join(&bs.post.writes);
+        for (ownership, trie) in &bs.post.ownership_flows {
+            match ownership_flows.get_mut(ownership) {
+                Some(my_trie) => {
+                    my_trie.join(trie);
+                }
+                None => {
+                    ownership_flows.insert(*ownership, trie.clone());
+                }
+            }
+        }
+    }
+
+    FunctionSummary {
+        writes,
+        ownership_flows,
+    }
+}
+
+// =============================================================================
+// Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use move_stackless_bytecode_2::ast::*;
+    use std::rc::Rc;
+
+    fn sym(s: &str) -> Symbol {
+        Symbol::from(s)
+    }
+
+    fn u64_type() -> Rc<Type> {
+        Rc::new(Type::U64)
+    }
+
+    fn mut_ref_type() -> Rc<Type> {
+        Rc::new(Type::Reference(true, Box::new(Type::U64)))
+    }
+
+    fn imm_ref_type() -> Rc<Type> {
+        Rc::new(Type::Reference(false, Box::new(Type::U64)))
+    }
+
+    fn make_reg(id: RegId) -> Register {
+        Register {
+            name: id,
+            ty: u64_type(),
+        }
+    }
+
+    fn make_mut_ref_reg(id: RegId) -> Register {
+        Register {
+            name: id,
+            ty: mut_ref_type(),
+        }
+    }
+
+    fn make_imm_ref_reg(id: RegId) -> Register {
+        Register {
+            name: id,
+            ty: imm_ref_type(),
+        }
+    }
+
+    fn trivial_imm() -> Trivial {
+        Trivial::Immediate(move_core_types::runtime_value::MoveValue::U64(0))
+    }
+
+    fn trivial_reg(id: RegId) -> Trivial {
+        Trivial::Register(Register {
+            name: id,
+            ty: u64_type(),
+        })
+    }
+
+    fn trivial_mut_ref_reg(id: RegId) -> Trivial {
+        Trivial::Register(Register {
+            name: id,
+            ty: mut_ref_type(),
+        })
+    }
+
+    fn make_function(blocks: Vec<(Label, Vec<Instruction>)>, entry: Label) -> Function {
+        let basic_blocks = blocks
+            .into_iter()
+            .map(|(label, instrs)| (label, BasicBlock::from_instructions(label, instrs)))
+            .collect();
+        Function {
+            name: sym("test"),
+            entry_label: entry,
+            basic_blocks,
+        }
+    }
+
+    fn make_field_ref(
+        struct_name: &str,
+        field_name: &str,
+    ) -> Box<normalized::FieldRef<Symbol>> {
+        let addr = AccountAddress::from_hex_literal("0xabc").unwrap();
+        let struct_ = Rc::new(normalized::Struct {
+            defining_module: normalized::ModuleId {
+                address: addr,
+                name: sym("test_module"),
+            },
+            name: sym(struct_name),
+            abilities: move_binary_format::file_format::AbilitySet::EMPTY,
+            type_parameters: vec![],
+            fields: normalized::Fields(Default::default()),
+        });
+        let field = Rc::new(normalized::Field {
+            name: sym(field_name),
+            type_: Type::U64,
+        });
+        Box::new(normalized::FieldRef {
+            struct_,
+            field,
+            instantiation: Rc::new(vec![]),
+        })
+    }
+
+    fn sui_module_id() -> normalized::ModuleId<Symbol> {
+        normalized::ModuleId {
+            address: sui_addr(),
+            name: sym("transfer"),
+        }
+    }
+
+    // ─── Tests ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_initial_state() {
+        let state = initial_state(3);
+        assert_eq!(state.local_aliases.len(), 3);
+        let a0 = state.local_aliases.get(&0).unwrap();
+        assert!(a0.contains(&AccessPath::new_root(Root::formal(0))));
+    }
+
+    #[test]
+    fn test_store_loc_aliases() {
+        // StoreLoc { loc: 1, value: reg(0) }
+        // where reg(0) aliases Formal(0)
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // Load local 0 (Formal(0)) into reg 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // Store reg 0 into local 1
+                    Instruction::StoreLoc {
+                        loc: 1,
+                        value: trivial_reg(0),
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        // No writes expected (just copies).
+        assert!(summary.writes.is_empty());
+    }
+
+    #[test]
+    fn test_write_ref_through_mut_borrow_field() {
+        // fun test(s: &mut MyStruct) { s.x = 42; }
+        //
+        // Block 0:
+        //   r0 = Local { Copy, 0 }          // r0 aliases Formal(0)
+        //   r1 = MutBorrowField(x, [r0])     // r1 aliases Formal(0).x
+        //   _ = WriteRef([r1, r2])            // WRITE Formal(0).x
+        //   Return
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(1)],
+                        rhs: RValue::Data {
+                            op: DataOp::MutBorrowField(make_field_ref("MyStruct", "x")),
+                            args: vec![trivial_mut_ref_reg(0)],
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::WriteRef,
+                            args: vec![trivial_mut_ref_reg(1), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let write_path = AccessPath::new(Root::formal(0), vec![Offset::field(sym("x"))]);
+        assert!(summary.writes.get_access_path(&write_path).is_some());
+    }
+
+    #[test]
+    fn test_conservative_call_by_value() {
+        // fun test(obj: Coin) { consume(obj); }
+        // By-value arg → conservative write on Formal(0)
+        let target = (
+            normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                name: sym("mod"),
+            },
+            sym("consume"),
+        );
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target,
+                            args: vec![trivial_reg(0)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(summary.writes.get_access_path(&formal0).is_some());
+    }
+
+    #[test]
+    fn test_conservative_call_mut_ref() {
+        // fun test(x: &mut u64) { modify(x); }
+        // &mut arg → conservative write on Formal(0)
+        let target = (
+            normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                name: sym("mod"),
+            },
+            sym("modify"),
+        );
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target,
+                            args: vec![trivial_mut_ref_reg(0)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(summary.writes.get_access_path(&formal0).is_some());
+    }
+
+    #[test]
+    fn test_call_immutable_ref_no_write() {
+        // fun test(x: &u64) { read_only(x); }
+        // &imm arg → no write
+        let target = (
+            normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                name: sym("mod"),
+            },
+            sym("read_only"),
+        );
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_imm_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target,
+                            args: vec![Trivial::Register(Register {
+                                name: 0,
+                                ty: imm_ref_type(),
+                            })],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        assert!(summary.writes.is_empty());
+    }
+
+    #[test]
+    fn test_call_return_root_tracking() {
+        // fun test() { let x = create(); use(x); }
+        // x gets CallReturn{B0,0,0} root
+        let target = (
+            normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                name: sym("factory"),
+            },
+            sym("create"),
+        );
+        let consume_target = (
+            normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                name: sym("mod"),
+            },
+            sym("consume"),
+        );
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = create()
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Call {
+                            target,
+                            args: vec![],
+                        },
+                    },
+                    // consume(r0) — by-value, so writes CallReturn{B0,0,0}
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: consume_target,
+                            args: vec![trivial_reg(0)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 0);
+        let cr_path = AccessPath::new_root(Root::call_return(0, 0, 0));
+        assert!(summary.writes.get_access_path(&cr_path).is_some());
+    }
+
+    #[test]
+    fn test_ownership_flow_transfer() {
+        // fun test(obj: Coin) { transfer::transfer(obj, @0x1); }
+        // Formal(0) flows into Owned
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("transfer")),
+                            args: vec![trivial_reg(0), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let owned_trie = summary.ownership_flows.get(&Ownership::Owned).unwrap();
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(owned_trie.get_access_path(&formal0).is_some());
+    }
+
+    #[test]
+    fn test_ownership_flow_share() {
+        // fun test(obj: Pool) { transfer::share_object(obj); }
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("share_object")),
+                            args: vec![trivial_reg(0)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(shared_trie.get_access_path(&formal0).is_some());
+    }
+
+    #[test]
+    fn test_ownership_flow_freeze() {
+        // fun test(obj: Config) { transfer::freeze_object(obj); }
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("freeze_object")),
+                            args: vec![trivial_reg(0)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let imm_trie = summary.ownership_flows.get(&Ownership::Immutable).unwrap();
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(imm_trie.get_access_path(&formal0).is_some());
+    }
+
+    #[test]
+    fn test_call_return_into_share() {
+        // fun test() {
+        //   let pool = create_pool();    // CallReturn{B0,0,0}
+        //   transfer::share_object(pool);
+        // }
+        // CallReturn{B0,0,0} should appear in ownership_flows[Shared]
+        let create_target = (
+            normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                name: sym("factory"),
+            },
+            sym("create_pool"),
+        );
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = create_pool()
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Call {
+                            target: create_target,
+                            args: vec![],
+                        },
+                    },
+                    // store to local so we can pass to share
+                    Instruction::StoreLoc {
+                        loc: 0,
+                        value: trivial_reg(0),
+                    },
+                    // r1 = load local 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Move,
+                            arg: 0,
+                        },
+                    },
+                    // transfer::share_object(r1)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("share_object")),
+                            args: vec![trivial_reg(1)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 0);
+        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let cr_path = AccessPath::new_root(Root::call_return(0, 0, 0));
+        assert!(shared_trie.get_access_path(&cr_path).is_some());
+    }
+
+    #[test]
+    fn test_cross_block_alias_tracking() {
+        // Block 0: r0 = Copy local 0; StoreLoc 1, r0; Jump(1)
+        // Block 1: r1 = Move local 1; WriteRef([r1, ...]); Return
+        // Should write Formal(0)
+        let func = make_function(
+            vec![
+                (
+                    0,
+                    vec![
+                        Instruction::AssignReg {
+                            lhs: vec![make_mut_ref_reg(0)],
+                            rhs: RValue::Local {
+                                op: LocalOp::Copy,
+                                arg: 0,
+                            },
+                        },
+                        Instruction::StoreLoc {
+                            loc: 1,
+                            value: trivial_mut_ref_reg(0),
+                        },
+                        Instruction::Jump(1),
+                    ],
+                ),
+                (
+                    1,
+                    vec![
+                        Instruction::AssignReg {
+                            lhs: vec![make_mut_ref_reg(1)],
+                            rhs: RValue::Local {
+                                op: LocalOp::Move,
+                                arg: 1,
+                            },
+                        },
+                        Instruction::AssignReg {
+                            lhs: vec![],
+                            rhs: RValue::Data {
+                                op: DataOp::WriteRef,
+                                args: vec![trivial_mut_ref_reg(1), trivial_imm()],
+                            },
+                        },
+                        Instruction::Return(vec![]),
+                    ],
+                ),
+            ],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(summary.writes.get_access_path(&formal0).is_some());
+    }
+
+    #[test]
+    fn test_pack_produces_fresh_value() {
+        // fun test() { let s = Pack(MyStruct, [...]); }
+        // Pack result should not alias any formal.
+        let struct_ref = Box::new(normalized::StructRef {
+            struct_: Rc::new(normalized::Struct {
+                defining_module: normalized::ModuleId {
+                    address: AccountAddress::from_hex_literal("0xabc").unwrap(),
+                    name: sym("mod"),
+                },
+                name: sym("MyStruct"),
+                abilities: move_binary_format::file_format::AbilitySet::EMPTY,
+                type_parameters: vec![],
+                fields: normalized::Fields(Default::default()),
+            }),
+            type_arguments: Rc::new(vec![]),
+        });
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(0)],
+                        rhs: RValue::Data {
+                            op: DataOp::Pack(struct_ref),
+                            args: vec![trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 0);
+        assert!(summary.writes.is_empty());
+    }
+
+    #[test]
+    fn test_vec_push_back_writes() {
+        // fun test(v: &mut vector<u64>) { vector::push_back(v, 42); }
+        // Should write Formal(0)[_]
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::VecPushBack(Rc::new(Type::U64)),
+                            args: vec![trivial_mut_ref_reg(0), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        let write_path = AccessPath::new(Root::formal(0), vec![Offset::vector_index()]);
+        assert!(summary.writes.get_access_path(&write_path).is_some());
+    }
+
+    #[test]
+    fn test_empty_function() {
+        let func = make_function(vec![(0, vec![Instruction::Return(vec![])])], 0);
+        let summary = analyze(&func, 0);
+        assert!(summary.writes.is_empty());
+        assert!(summary.ownership_flows.is_empty());
+    }
+}

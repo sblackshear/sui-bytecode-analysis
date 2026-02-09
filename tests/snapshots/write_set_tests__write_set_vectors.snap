@@ -1,0 +1,23 @@
+---
+source: tests/write_set_tests.rs
+expression: "format_module(&bytecode, &param_counts, \"vectors\")"
+---
+Function: vectors::pop (1 params)
+  writes: {Formal(0)[_]: Tracked}
+  ownership_flows: {}
+
+Function: vectors::push (2 params)
+  writes: {Formal(0)[_]: Tracked}
+  ownership_flows: {}
+
+Function: vectors::read_element (2 params)
+  writes: {}
+  ownership_flows: {}
+
+Function: vectors::set_element (3 params)
+  writes: {Formal(0)[_]: Tracked}
+  ownership_flows: {}
+
+Function: vectors::swap_elems (3 params)
+  writes: {Formal(0)[_]: Tracked}
+  ownership_flows: {}

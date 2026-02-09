@@ -3,3 +3,4 @@
 
 pub mod liveness;
 pub mod reaching_defs;
+pub mod write_set;

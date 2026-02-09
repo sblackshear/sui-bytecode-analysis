@@ -1,0 +1,19 @@
+---
+source: tests/write_set_tests.rs
+expression: "format_module(&bytecode, &param_counts, \"field_writes\")"
+---
+Function: field_writes::get_value (1 params)
+  writes: {}
+  ownership_flows: {}
+
+Function: field_writes::set_both (3 params)
+  writes: {Formal(0).first: Tracked, Formal(0).second: Tracked}
+  ownership_flows: {}
+
+Function: field_writes::set_nested (2 params)
+  writes: {Formal(0).inner.x: Tracked}
+  ownership_flows: {}
+
+Function: field_writes::set_value (2 params)
+  writes: {Formal(0).value: Tracked}
+  ownership_flows: {}

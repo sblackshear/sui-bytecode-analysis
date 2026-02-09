@@ -1,0 +1,11 @@
+---
+source: tests/write_set_tests.rs
+expression: "format_module(&bytecode, &param_counts, \"dynamic_fields\")"
+---
+Function: dynamic_fields::add_field (3 params)
+  writes: {Formal(0).id: Tracked, Formal(1): Tracked, Formal(2): Tracked}
+  ownership_flows: {}
+
+Function: dynamic_fields::remove_field (2 params)
+  writes: {Formal(0).id: Tracked, Formal(1): Tracked}
+  ownership_flows: {}

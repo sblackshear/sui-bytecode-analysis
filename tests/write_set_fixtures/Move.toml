@@ -1,0 +1,9 @@
+[package]
+name = "write_set_test_pkg"
+edition = "2024.beta"
+
+[dependencies]
+Sui = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-framework", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+
+[addresses]
+test_addr = "0x0"

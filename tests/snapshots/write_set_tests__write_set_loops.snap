@@ -1,0 +1,11 @@
+---
+source: tests/write_set_tests.rs
+expression: "format_module(&bytecode, &param_counts, \"loops\")"
+---
+Function: loops::fill_vector (2 params)
+  writes: {Formal(0)[_]: Tracked}
+  ownership_flows: {}
+
+Function: loops::increment_n_times (2 params)
+  writes: {Formal(0).value: Tracked}
+  ownership_flows: {}
