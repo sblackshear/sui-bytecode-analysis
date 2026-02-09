@@ -1,0 +1,11 @@
+---
+source: tests/write_set_tests.rs
+expression: "format_module(&bytecode, &param_counts, \"conditionals\")"
+---
+Function: conditionals::conditional_write (2 params)
+  writes: {Formal(0).value: Tracked}
+  ownership_flows: {}
+
+Function: conditionals::one_branch_write (2 params)
+  writes: {Formal(0).value: Tracked}
+  ownership_flows: {}

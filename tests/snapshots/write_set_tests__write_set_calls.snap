@@ -1,0 +1,27 @@
+---
+source: tests/write_set_tests.rs
+expression: "format_module(&bytecode, &param_counts, \"calls\")"
+---
+Function: calls::call_by_value (1 params)
+  writes: {Formal(0): Tracked}
+  ownership_flows: {}
+
+Function: calls::call_with_imm_ref (1 params)
+  writes: {}
+  ownership_flows: {}
+
+Function: calls::call_with_mut_ref (1 params)
+  writes: {Formal(0): Tracked}
+  ownership_flows: {}
+
+Function: calls::consume (1 params)
+  writes: {}
+  ownership_flows: {}
+
+Function: calls::helper_mut (1 params)
+  writes: {Formal(0).value: Tracked}
+  ownership_flows: {}
+
+Function: calls::helper_read (1 params)
+  writes: {}
+  ownership_flows: {}

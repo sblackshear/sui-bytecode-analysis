@@ -28,8 +28,8 @@ Function: max
       lcl_2 = reg_4 : u64
     defs: {lcl_0: {entry:0}, lcl_2: {0:1}}
   LBL_9:
-    defs: {lcl_1: {entry:1}, lcl_2: {4:1}}
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}, lcl_2: {4:1, 7:1}}
       reg_5 : u64 = Move(lcl_2)
-    defs: {lcl_1: {entry:1}}
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}}
       Return(reg_5 : u64)
-    defs: {lcl_1: {entry:1}}
+    defs: {lcl_0: {entry:0}, lcl_1: {entry:1}}

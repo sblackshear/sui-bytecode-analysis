@@ -14,6 +14,8 @@
 //! 2. Write test functions in the generated stub source files
 //! 3. Use `BytecodeTestRunner` to execute tests against the original bytecode
 
+pub mod access_path;
+pub mod access_path_trie;
 pub mod bytecode_merger;
 pub mod call_graph;
 pub mod corpus;

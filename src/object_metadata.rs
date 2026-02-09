@@ -51,6 +51,18 @@ pub enum Ownership {
     Receive,
 }
 
+impl std::fmt::Display for Ownership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned => write!(f, "Owned"),
+            Self::Immutable => write!(f, "Immutable"),
+            Self::Shared => write!(f, "Shared"),
+            Self::Party => write!(f, "Party"),
+            Self::Receive => write!(f, "Receive"),
+        }
+    }
+}
+
 /// Metadata discovered for a single object type.
 #[derive(Debug, Clone)]
 pub struct ObjectMetadata {
@@ -65,7 +77,7 @@ pub type ObjectMetadataTable = BTreeMap<ObjectTypeId, ObjectMetadata>;
 // ── Constants ───────────────────────────────────────────────────────────────
 
 /// 0x2 — the Sui framework address.
-fn sui_addr() -> AccountAddress {
+pub(crate) fn sui_addr() -> AccountAddress {
     AccountAddress::from_hex_literal("0x2").unwrap()
 }
 
@@ -171,16 +183,16 @@ fn transitive_closure(func: &FunctionId, call_graph: &CallGraph) -> BTreeSet<Fun
 // ── Step 4: Ownership analysis ──────────────────────────────────────────────
 
 /// Ownership transfer functions at 0x2::transfer.
-struct TransferSpec {
-    name: &'static str,
-    ownership: Ownership,
+pub(crate) struct TransferSpec {
+    pub(crate) name: &'static str,
+    pub(crate) ownership: Ownership,
     /// Which argument index carries the object type.
-    arg_index: usize,
+    pub(crate) arg_index: usize,
     /// Whether the arg type is wrapped (e.g. `Receiving<T>` → unwrap type_arguments[0]).
-    unwrap: bool,
+    pub(crate) unwrap: bool,
 }
 
-const TRANSFER_SPECS: &[TransferSpec] = &[
+pub(crate) const TRANSFER_SPECS: &[TransferSpec] = &[
     TransferSpec {
         name: "transfer",
         ownership: Ownership::Owned,
