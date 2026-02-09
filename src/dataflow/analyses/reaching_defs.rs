@@ -12,7 +12,9 @@
 //! A `Move` of a local kills its definitions (the local is no longer usable after a move).
 
 use crate::dataflow::{
-    analysis::{BlockState, StateMap, TransferFunctions, block_successors, compute_fallthrough_map},
+    analysis::{
+        BlockState, StateMap, TransferFunctions, block_successors, compute_fallthrough_map,
+    },
     domains::{AbstractDomain, JoinResult, MapDomain, SetDomain},
 };
 use move_stackless_bytecode_2::ast::{Function, Instruction, Label, LocalId, RValue};

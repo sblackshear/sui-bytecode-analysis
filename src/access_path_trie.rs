@@ -110,11 +110,7 @@ impl<T: AbstractDomain + Clone> TrieNode<T> {
     /// Iterate all paths reachable from this node, yielding `(offsets, &T)`.
     ///
     /// `prefix` accumulates the offsets traversed so far.
-    fn iter_paths_opt<'a>(
-        &'a self,
-        prefix: &mut Vec<Offset>,
-        out: &mut Vec<(Vec<Offset>, &'a T)>,
-    ) {
+    fn iter_paths_opt<'a>(&'a self, prefix: &mut Vec<Offset>, out: &mut Vec<(Vec<Offset>, &'a T)>) {
         if let Some(ref d) = self.data {
             out.push((prefix.clone(), d));
         }
@@ -324,10 +320,7 @@ fn update_node<T: AbstractDomain + Clone>(
 
 /// Remove the node at the given offset path. Returns `true` if something was
 /// removed.
-fn remove_from_node<T: AbstractDomain + Clone>(
-    node: &mut TrieNode<T>,
-    offsets: &[Offset],
-) -> bool {
+fn remove_from_node<T: AbstractDomain + Clone>(node: &mut TrieNode<T>, offsets: &[Offset]) -> bool {
     if offsets.len() == 1 {
         return node.children.remove(&offsets[0]).is_some();
     }

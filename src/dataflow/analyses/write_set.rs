@@ -106,8 +106,7 @@ impl AbstractDomain for WriteSetState {
                     changed = changed.combine(my_trie.join(other_trie));
                 }
                 None => {
-                    self.ownership_flows
-                        .insert(*ownership, other_trie.clone());
+                    self.ownership_flows.insert(*ownership, other_trie.clone());
                     changed = JoinResult::Changed;
                 }
             }
@@ -142,11 +141,7 @@ pub fn initial_state(num_params: usize) -> WriteSetState {
 /// - `Trivial::Immediate(_)` → empty set (constants don't alias formals)
 fn resolve_trivial(state: &WriteSetState, t: &Trivial) -> AliasSet {
     match t {
-        Trivial::Register(r) => state
-            .reg_aliases
-            .get(&r.name)
-            .cloned()
-            .unwrap_or_default(),
+        Trivial::Register(r) => state.reg_aliases.get(&r.name).cloned().unwrap_or_default(),
         Trivial::Immediate(_) => AliasSet::default(),
     }
 }
@@ -240,11 +235,7 @@ impl TransferFunctions for WriteSet {
                         op: LocalOp::Move | LocalOp::Copy | LocalOp::Borrow(_),
                         arg,
                     } => {
-                        let aliases = state
-                            .local_aliases
-                            .get(arg)
-                            .cloned()
-                            .unwrap_or_default();
+                        let aliases = state.local_aliases.get(arg).cloned().unwrap_or_default();
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, aliases);
                         }
@@ -464,11 +455,7 @@ impl WriteSet {
             if let Trivial::Register(r) = arg {
                 let ty: &Type = &r.ty;
                 if is_by_value(ty) || is_mut_ref(ty) {
-                    let aliases = state
-                        .reg_aliases
-                        .get(&r.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let aliases = state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
                     record_writes(&mut state.writes, &aliases);
                 }
             }
@@ -481,11 +468,7 @@ impl WriteSet {
                 if fn_name == spec.name {
                     if let Some(arg) = args.get(spec.arg_index) {
                         let aliases = resolve_trivial(state, arg);
-                        record_ownership_flow(
-                            &mut state.ownership_flows,
-                            spec.ownership,
-                            &aliases,
-                        );
+                        record_ownership_flow(&mut state.ownership_flows, spec.ownership, &aliases);
                     }
                 }
             }
@@ -494,10 +477,9 @@ impl WriteSet {
         // 3. Assign fresh CallReturn roots to each return register.
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
-            state.reg_aliases.insert(
-                r.name,
-                SetDomain::singleton(AccessPath::new_root(cr_root)),
-            );
+            state
+                .reg_aliases
+                .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
         }
     }
 
@@ -782,10 +764,7 @@ mod tests {
         }
     }
 
-    fn make_field_ref(
-        struct_name: &str,
-        field_name: &str,
-    ) -> Box<normalized::FieldRef<Symbol>> {
+    fn make_field_ref(struct_name: &str, field_name: &str) -> Box<normalized::FieldRef<Symbol>> {
         let addr = AccountAddress::from_hex_literal("0xabc").unwrap();
         let struct_ = Rc::new(normalized::Struct {
             defining_module: normalized::ModuleId {

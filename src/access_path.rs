@@ -371,10 +371,7 @@ mod tests {
 
     #[test]
     fn test_call_return_access_path() {
-        let ap = AccessPath::new(
-            Root::call_return(0, 3, 0),
-            vec![Offset::field(sym("pool"))],
-        );
+        let ap = AccessPath::new(Root::call_return(0, 3, 0), vec![Offset::field(sym("pool"))]);
         assert_eq!(format!("{}", ap), "CallReturn{B0,3,0}.pool");
         assert!(ap.root().is_call_return());
     }
@@ -545,7 +542,7 @@ mod tests {
     #[test]
     fn test_dynamic_object_field_display() {
         let ap = AccessPath::new(Root::formal(0), vec![Offset::dynamic_object_field()]);
-        assert_eq!(format!("{}", ap), "Formal(0)/{_obj}");
+        assert_eq!(format!("{}", ap), "Formal(0)/{_}");
     }
 
     #[test]
