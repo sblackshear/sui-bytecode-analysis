@@ -46,16 +46,16 @@ module test_addr::dynamic_fields {
         dynamic_field::remove_if_exists(&mut reg.id, key)
     }
 
-    // borrow_mut returns &mut aliasing Formal(0)/{_}, WriteRef writes it.
-    // Expected writes: Formal(0)/{_}
+    // borrow_mut returns &mut aliasing Formal(0)/{_}. WriteRef through field write adds /*
+    // Expected writes: Formal(0)/{_}/*
     public fun df_mutate(reg: &mut Registry, key: u64) {
         let val = dynamic_field::borrow_mut<u64, u64>(&mut reg.id, key);
         *val = 42;
     }
 
     // borrow_mut returns &mut Inner aliasing Formal(0)/{_}.
-    // MutBorrowField(.f) stays Formal(0)/{_}. WriteRef writes it.
-    // Expected writes: Formal(0)/{_}
+    // MutBorrowField(.f) adds /*, WriteRef writes it.
+    // Expected writes: Formal(0)/{_}/*
     public fun df_write_inner_field(reg: &mut Registry, key: u64) {
         let obj = dynamic_field::borrow_mut<u64, Inner>(&mut reg.id, key);
         obj.f = 42;
@@ -63,35 +63,34 @@ module test_addr::dynamic_fields {
 
     // ── dynamic_object_field ───────────────────────────────────────────
 
-    // Expected writes: Formal(0)/{_obj}
+    // Expected writes: Formal(0)/{_}
     public fun dof_add(reg: &mut Registry, key: u64, child: Child) {
         dynamic_object_field::add(&mut reg.id, key, child);
     }
 
-    // Expected writes: Formal(0)/{_obj}
+    // Expected writes: Formal(0)/{_}
     public fun dof_remove(reg: &mut Registry, key: u64): Child {
         dynamic_object_field::remove(&mut reg.id, key)
     }
 
-    // borrow_mut returns &mut Child aliasing Formal(0)/{_obj}.
-    // MutBorrowField(.v) stays Formal(0)/{_obj}. WriteRef writes it.
-    // Expected writes: Formal(0)/{_obj}
+    // borrow_mut returns &mut Child aliasing Formal(0)/{_}.
+    // MutBorrowField(.v) adds /*, WriteRef writes it.
+    // Expected writes: Formal(0)/{_}/*
     public fun dof_mutate(reg: &mut Registry, key: u64) {
         let child = dynamic_object_field::borrow_mut<u64, Child>(&mut reg.id, key);
         child.v = 99;
     }
 
     // Write to nested field: borrow_mut returns &mut ChildWithNested aliasing
-    // Formal(0)/{_obj}. MutBorrowField(.data) stays Formal(0)/{_obj},
-    // then MutBorrowField(.x) also stays Formal(0)/{_obj}. WriteRef writes it.
-    // Expected writes: Formal(0)/{_obj}
+    // Formal(0)/{_}. MutBorrowField(.data) then MutBorrowField(.x) adds /*
+    // Expected writes: Formal(0)/{_}/*
     public fun dof_write_nested_field(reg: &mut Registry, key: u64) {
         let child = dynamic_object_field::borrow_mut<u64, ChildWithNested>(&mut reg.id, key);
         child.data.x = 42;
     }
 
     // Write to multiple fields of the same child object.
-    // Expected writes: Formal(0)/{_obj}
+    // Expected writes: Formal(0)/{_}/*
     public fun dof_write_multiple_fields(reg: &mut Registry, key: u64) {
         let child = dynamic_object_field::borrow_mut<u64, ChildWithNested>(&mut reg.id, key);
         child.data.x = 1;
@@ -100,7 +99,7 @@ module test_addr::dynamic_fields {
     }
 
     // Borrow child, then borrow a reference to one of its fields.
-    // Expected writes: Formal(0)/{_obj}
+    // Expected writes: Formal(0)/{_}/*
     public fun dof_write_field_via_ref(reg: &mut Registry, key: u64) {
         let child = dynamic_object_field::borrow_mut<u64, ChildWithNested>(&mut reg.id, key);
         let nested_ref = &mut child.data;
