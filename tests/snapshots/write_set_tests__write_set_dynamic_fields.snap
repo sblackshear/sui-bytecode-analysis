@@ -7,7 +7,7 @@ Function: dynamic_fields::df_add (3 params)
   ownership_flows: {}
 
 Function: dynamic_fields::df_mutate (2 params)
-  writes: {Formal(0)/{_}: Tracked}
+  writes: {Formal(0)/{_}/*: Tracked}
   ownership_flows: {}
 
 Function: dynamic_fields::df_remove (2 params)
@@ -19,17 +19,29 @@ Function: dynamic_fields::df_remove_if_exists (2 params)
   ownership_flows: {}
 
 Function: dynamic_fields::df_write_inner_field (2 params)
-  writes: {Formal(0)/{_}: Tracked}
+  writes: {Formal(0)/{_}/*: Tracked}
   ownership_flows: {}
 
 Function: dynamic_fields::dof_add (3 params)
-  writes: {Formal(0)/{_obj}: Tracked}
+  writes: {Formal(0)/{_}: Tracked}
   ownership_flows: {}
 
 Function: dynamic_fields::dof_mutate (2 params)
-  writes: {Formal(0)/{_obj}: Tracked}
+  writes: {Formal(0)/{_}/*: Tracked}
   ownership_flows: {}
 
 Function: dynamic_fields::dof_remove (2 params)
-  writes: {Formal(0)/{_obj}: Tracked}
+  writes: {Formal(0)/{_}: Tracked}
+  ownership_flows: {}
+
+Function: dynamic_fields::dof_write_field_via_ref (2 params)
+  writes: {Formal(0)/{_}/*: Tracked}
+  ownership_flows: {}
+
+Function: dynamic_fields::dof_write_multiple_fields (2 params)
+  writes: {Formal(0)/{_}/*: Tracked}
+  ownership_flows: {}
+
+Function: dynamic_fields::dof_write_nested_field (2 params)
+  writes: {Formal(0)/{_}/*: Tracked}
   ownership_flows: {}

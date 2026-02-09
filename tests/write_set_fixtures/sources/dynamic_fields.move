@@ -13,9 +13,20 @@ module test_addr::dynamic_fields {
         f: u64,
     }
 
+    public struct Nested has store {
+        x: u64,
+        y: u64,
+    }
+
     public struct Child has key, store {
         id: object::UID,
         v: u64,
+    }
+
+    public struct ChildWithNested has key, store {
+        id: object::UID,
+        data: Nested,
+        count: u64,
     }
 
     // ── dynamic_field ──────────────────────────────────────────────────
@@ -69,4 +80,36 @@ module test_addr::dynamic_fields {
         let child = dynamic_object_field::borrow_mut<u64, Child>(&mut reg.id, key);
         child.v = 99;
     }
+
+    // Write to nested field: borrow_mut returns &mut ChildWithNested aliasing
+    // Formal(0)/{_obj}. MutBorrowField(.data) stays Formal(0)/{_obj},
+    // then MutBorrowField(.x) also stays Formal(0)/{_obj}. WriteRef writes it.
+    // Expected writes: Formal(0)/{_obj}
+    public fun dof_write_nested_field(reg: &mut Registry, key: u64) {
+        let child = dynamic_object_field::borrow_mut<u64, ChildWithNested>(&mut reg.id, key);
+        child.data.x = 42;
+    }
+
+    // Write to multiple fields of the same child object.
+    // Expected writes: Formal(0)/{_obj}
+    public fun dof_write_multiple_fields(reg: &mut Registry, key: u64) {
+        let child = dynamic_object_field::borrow_mut<u64, ChildWithNested>(&mut reg.id, key);
+        child.data.x = 1;
+        child.data.y = 2;
+        child.count = 3;
+    }
+
+    // Borrow child, then borrow a reference to one of its fields.
+    // Expected writes: Formal(0)/{_obj}
+    public fun dof_write_field_via_ref(reg: &mut Registry, key: u64) {
+        let child = dynamic_object_field::borrow_mut<u64, ChildWithNested>(&mut reg.id, key);
+        let nested_ref = &mut child.data;
+        nested_ref.x = 100;
+        nested_ref.y = 200;
+    }
+
+    // Note: internal_add, internal_remove, and internal_borrow_mut are public(package)
+    // functions that can only be called from within the Sui framework. They have
+    // identical semantics to their public counterparts and are handled by the
+    // write-set analysis model, but cannot be tested from external packages.
 }

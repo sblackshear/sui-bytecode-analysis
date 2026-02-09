@@ -2,6 +2,22 @@
 source: tests/write_set_tests.rs
 expression: "format_module(&bytecode, &param_counts, \"vectors\")"
 ---
+Function: vectors::mutate_element_field (2 params)
+  writes: {Formal(0)[_]/*: Tracked}
+  ownership_flows: {}
+
+Function: vectors::mutate_field_via_ref (2 params)
+  writes: {Formal(0)[_]/*: Tracked}
+  ownership_flows: {}
+
+Function: vectors::mutate_multiple_fields (2 params)
+  writes: {Formal(0)[_]/*: Tracked}
+  ownership_flows: {}
+
+Function: vectors::mutate_nested_field (2 params)
+  writes: {Formal(0)[_]/*: Tracked}
+  ownership_flows: {}
+
 Function: vectors::pop (1 params)
   writes: {Formal(0)[_]: Tracked}
   ownership_flows: {}
