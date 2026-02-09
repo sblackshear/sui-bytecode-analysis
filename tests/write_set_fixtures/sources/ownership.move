@@ -44,4 +44,17 @@ module test_addr::ownership {
     public fun do_public_transfer(obj: MyObj, recipient: address) {
         transfer::public_transfer(obj, recipient);
     }
+
+    public struct Wrapper has key, store {
+        id: object::UID,
+        obj: MyObj,
+    }
+
+    // Packed value is wrapped inside another freshly packed object, then shared.
+    // Both Pack sites should produce roots; the outer one flows into Shared.
+    public fun pack_and_wrap_share(ctx: &mut TxContext) {
+        let inner = MyObj { id: object::new(ctx), data: 0 };
+        let wrapper = Wrapper { id: object::new(ctx), obj: inner };
+        transfer::share_object(wrapper);
+    }
 }
