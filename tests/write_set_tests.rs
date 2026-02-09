@@ -31,7 +31,8 @@ fn compile_fixture() -> Vec<CompiledModule> {
         let mut bytes = vec![];
         unit.serialize_with_version(unit.version, &mut bytes)
             .expect("serialize failed");
-        let module = CompiledModule::deserialize_with_defaults(&bytes).expect("deserialize failed");
+        let module =
+            CompiledModule::deserialize_with_defaults(&bytes).expect("deserialize failed");
         modules.push(module);
     }
     modules
@@ -77,11 +78,7 @@ fn format_summary(
     let summary = write_set::analyze(func, num_params);
 
     let mut out = String::new();
-    writeln!(
-        out,
-        "Function: {module_name}::{func_name} ({num_params} params)"
-    )
-    .unwrap();
+    writeln!(out, "Function: {module_name}::{func_name} ({num_params} params)").unwrap();
     write!(out, "{summary}").unwrap();
     out
 }

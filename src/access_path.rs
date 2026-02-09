@@ -339,7 +339,10 @@ mod tests {
 
     #[test]
     fn test_call_return_access_path() {
-        let ap = AccessPath::new(Root::call_return(0, 3, 0), vec![Offset::field(sym("pool"))]);
+        let ap = AccessPath::new(
+            Root::call_return(0, 3, 0),
+            vec![Offset::field(sym("pool"))],
+        );
         assert_eq!(format!("{}", ap), "CallReturn{B0,3,0}.pool");
         assert!(ap.root().is_call_return());
     }
