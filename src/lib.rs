@@ -16,6 +16,7 @@
 
 pub mod access_path;
 pub mod access_path_trie;
+pub mod value;
 pub mod bytecode_merger;
 pub mod call_graph;
 pub mod corpus;

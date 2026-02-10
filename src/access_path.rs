@@ -23,6 +23,7 @@
 //! * Sui dynamic field offsets are supported
 //! * `CallReturn` roots for tracking intraprocedural call-return values
 
+use crate::value::Value;
 use move_stackless_bytecode_2::ast::Label;
 use move_symbol_pool::Symbol;
 use std::fmt;
@@ -72,23 +73,35 @@ pub enum Offset {
     /// access; the variant is the context, not a separate navigation step.
     Field(Symbol),
 
-    /// Unknown index into a vector.
-    VectorIndex,
+    /// Index into a vector. The `Value` is `Constant(Num(i))` when the index
+    /// is a known compile-time constant, or `Unknown` otherwise.
+    VectorIndex(Value),
 
-    /// Access through a `0x2::dynamic_field` operation. The specific child
-    /// is not statically known. Further field refinement past this offset
-    /// is meaningless.
-    DynamicField,
+    /// Access through a `0x2::dynamic_field` operation. The `Value` is the
+    /// key when it is a known constant, or `Unknown` otherwise.
+    DynamicField(Value),
 
-    /// Access through a `0x2::dynamic_object_field` operation. The specific
-    /// child is not statically known. Further field refinement past this
-    /// offset is meaningless.
-    DynamicObjectField,
+    /// Access through a `0x2::dynamic_object_field` operation. The `Value`
+    /// is the key when it is a known constant, or `Unknown` otherwise.
+    DynamicObjectField(Value),
 
     /// Wildcard representing "some field" within a container whose identity
     /// is not statically known (e.g., a field within a dynamic child).
     /// Used to distinguish mutating the container itself vs. mutating
     /// fields within it.
+    Wildcard,
+}
+
+/// The kind of an offset, ignoring the carried value.
+///
+/// Used for widening in the trie join: offsets of the same kind but different
+/// values are collapsed into a single offset with `Value::Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetKind {
+    Field,
+    VectorIndex,
+    DynamicField,
+    DynamicObjectField,
     Wildcard,
 }
 
@@ -168,19 +181,34 @@ impl Offset {
         Self::Field(name)
     }
 
-    /// Create a vector index offset.
-    pub fn vector_index() -> Self {
-        Self::VectorIndex
+    /// Create a vector index offset with a known or unknown value.
+    pub fn vector_index(v: Value) -> Self {
+        Self::VectorIndex(v)
     }
 
-    /// Create a dynamic field offset (`0x2::dynamic_field`).
-    pub fn dynamic_field() -> Self {
-        Self::DynamicField
+    /// Create a vector index offset with an unknown index.
+    pub fn vector_index_unknown() -> Self {
+        Self::VectorIndex(Value::Unknown)
     }
 
-    /// Create a dynamic object field offset (`0x2::dynamic_object_field`).
-    pub fn dynamic_object_field() -> Self {
-        Self::DynamicObjectField
+    /// Create a dynamic field offset with a known or unknown key.
+    pub fn dynamic_field(v: Value) -> Self {
+        Self::DynamicField(v)
+    }
+
+    /// Create a dynamic field offset with an unknown key.
+    pub fn dynamic_field_unknown() -> Self {
+        Self::DynamicField(Value::Unknown)
+    }
+
+    /// Create a dynamic object field offset with a known or unknown key.
+    pub fn dynamic_object_field(v: Value) -> Self {
+        Self::DynamicObjectField(v)
+    }
+
+    /// Create a dynamic object field offset with an unknown key.
+    pub fn dynamic_object_field_unknown() -> Self {
+        Self::DynamicObjectField(Value::Unknown)
     }
 
     /// Create a wildcard offset representing "some field" within a container.
@@ -190,20 +218,46 @@ impl Offset {
 
     /// Return `true` if this offset is the same in all concrete executions.
     ///
-    /// Field offsets are statically known (they select a fixed member).
-    /// Vector indices, dynamic field offsets, and wildcards are not.
+    /// Field offsets are statically known. Vector indices, dynamic field
+    /// offsets, and dynamic object field offsets are statically known only
+    /// when their value is a known constant. Wildcards are never statically
+    /// known.
     pub fn is_statically_known(&self) -> bool {
         match self {
             Self::Field(_) => true,
-            Self::VectorIndex | Self::DynamicField | Self::DynamicObjectField | Self::Wildcard => {
-                false
+            Self::VectorIndex(v) | Self::DynamicField(v) | Self::DynamicObjectField(v) => {
+                v.is_constant()
             }
+            Self::Wildcard => false,
         }
     }
 
     /// Return `true` if this is a dynamic field or dynamic object field offset.
     pub fn is_dynamic(&self) -> bool {
-        matches!(self, Self::DynamicField | Self::DynamicObjectField)
+        matches!(self, Self::DynamicField(_) | Self::DynamicObjectField(_))
+    }
+
+    /// Return the kind of this offset, ignoring any carried value.
+    pub fn kind(&self) -> OffsetKind {
+        match self {
+            Self::Field(_) => OffsetKind::Field,
+            Self::VectorIndex(_) => OffsetKind::VectorIndex,
+            Self::DynamicField(_) => OffsetKind::DynamicField,
+            Self::DynamicObjectField(_) => OffsetKind::DynamicObjectField,
+            Self::Wildcard => OffsetKind::Wildcard,
+        }
+    }
+
+    /// Create an offset of the same kind with `Value::Unknown`.
+    ///
+    /// Returns `None` for `Field` and `Wildcard` (which don't carry values).
+    pub fn with_unknown_value(&self) -> Option<Self> {
+        match self.kind() {
+            OffsetKind::VectorIndex => Some(Self::VectorIndex(Value::Unknown)),
+            OffsetKind::DynamicField => Some(Self::DynamicField(Value::Unknown)),
+            OffsetKind::DynamicObjectField => Some(Self::DynamicObjectField(Value::Unknown)),
+            OffsetKind::Field | OffsetKind::Wildcard => None,
+        }
     }
 }
 
@@ -308,8 +362,8 @@ impl fmt::Display for Offset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Field(name) => write!(f, ".{}", name),
-            Self::VectorIndex => f.write_str("[_]"),
-            Self::DynamicField | Self::DynamicObjectField => f.write_str("/{_}"),
+            Self::VectorIndex(v) => write!(f, "[{}]", v),
+            Self::DynamicField(v) | Self::DynamicObjectField(v) => write!(f, "/{{{}}}", v),
             Self::Wildcard => f.write_str("/*"),
         }
     }
@@ -331,6 +385,7 @@ impl fmt::Display for AccessPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::Value;
 
     fn sym(s: &str) -> Symbol {
         Symbol::from(s)
@@ -396,16 +451,21 @@ mod tests {
         let f = Offset::field(sym("balance"));
         assert!(matches!(f, Offset::Field(s) if s.as_str() == "balance"));
 
-        let vi = Offset::vector_index();
-        assert!(matches!(vi, Offset::VectorIndex));
+        let vi = Offset::vector_index_unknown();
+        assert!(matches!(vi, Offset::VectorIndex(Value::Unknown)));
     }
 
     #[test]
     fn test_offset_is_statically_known() {
         assert!(Offset::field(sym("x")).is_statically_known());
-        assert!(!Offset::vector_index().is_statically_known());
-        assert!(!Offset::dynamic_field().is_statically_known());
-        assert!(!Offset::dynamic_object_field().is_statically_known());
+        assert!(!Offset::vector_index_unknown().is_statically_known());
+        assert!(!Offset::dynamic_field_unknown().is_statically_known());
+        assert!(!Offset::dynamic_object_field_unknown().is_statically_known());
+
+        // Constant-valued offsets are statically known.
+        use crate::value::Constant;
+        assert!(Offset::vector_index(Value::Constant(Constant::Num(2))).is_statically_known());
+        assert!(Offset::dynamic_field(Value::Constant(Constant::Num(5))).is_statically_known());
     }
 
     #[test]
@@ -442,7 +502,7 @@ mod tests {
     fn test_access_path_into_parts() {
         let ap = AccessPath::new(
             Root::formal(2),
-            vec![Offset::field(sym("x")), Offset::vector_index()],
+            vec![Offset::field(sym("x")), Offset::vector_index_unknown()],
         );
         let (root, offsets) = ap.into_parts();
         assert!(matches!(root, Root::Formal(2)));
@@ -459,14 +519,20 @@ mod tests {
 
         let ap2 = AccessPath::new(
             Root::formal(0),
-            vec![Offset::field(sym("items")), Offset::vector_index()],
+            vec![
+                Offset::field(sym("items")),
+                Offset::vector_index_unknown(),
+            ],
         );
         assert!(!ap2.is_statically_known());
 
-        let ap3 = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field()]);
+        let ap3 = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field_unknown()]);
         assert!(!ap3.is_statically_known());
 
-        let ap4 = AccessPath::new(Root::formal(0), vec![Offset::dynamic_object_field()]);
+        let ap4 = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_object_field_unknown()],
+        );
         assert!(!ap4.is_statically_known());
     }
 
@@ -502,7 +568,7 @@ mod tests {
 
     #[test]
     fn test_display_return_path() {
-        let ap = AccessPath::new(Root::ret(0), vec![Offset::vector_index()]);
+        let ap = AccessPath::new(Root::ret(0), vec![Offset::vector_index_unknown()]);
         assert_eq!(format!("{}", ap), "Ret(0)[_]");
     }
 
@@ -517,7 +583,7 @@ mod tests {
     fn test_offset_ordering() {
         let f1 = Offset::field(sym("a"));
         let f2 = Offset::field(sym("b"));
-        assert!(f1 != f2);
+        assert_ne!(f1, f2);
     }
 
     #[test]
@@ -535,13 +601,16 @@ mod tests {
 
     #[test]
     fn test_dynamic_field_display() {
-        let ap = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field()]);
+        let ap = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field_unknown()]);
         assert_eq!(format!("{}", ap), "Formal(0)/{_}");
     }
 
     #[test]
     fn test_dynamic_object_field_display() {
-        let ap = AccessPath::new(Root::formal(0), vec![Offset::dynamic_object_field()]);
+        let ap = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_object_field_unknown()],
+        );
         assert_eq!(format!("{}", ap), "Formal(0)/{_}");
     }
 
@@ -549,7 +618,7 @@ mod tests {
     fn test_struct_field_then_dynamic_field() {
         let ap = AccessPath::new(
             Root::formal(0),
-            vec![Offset::field(sym("id")), Offset::dynamic_field()],
+            vec![Offset::field(sym("id")), Offset::dynamic_field_unknown()],
         );
         assert_eq!(format!("{}", ap), "Formal(0).id/{_}");
         assert!(!ap.is_statically_known());
@@ -565,7 +634,7 @@ mod tests {
 
         let mut oset = BTreeSet::new();
         oset.insert(Offset::field(sym("x")));
-        oset.insert(Offset::vector_index());
+        oset.insert(Offset::vector_index_unknown());
         assert_eq!(oset.len(), 2);
 
         let mut apset = BTreeSet::new();

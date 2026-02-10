@@ -251,6 +251,59 @@ fn test_write_set_ownership() {
     insta::assert_snapshot!(format_module(&bytecode, &param_counts, "ownership"));
 }
 
+// ---------- constant_values ----------
+//
+// Tests that constant indices and keys are tracked precisely.
+//
+// Expected:
+//   vec_set_literal_index(v: &mut vector<u64>):
+//     writes: {Formal(0)[0]}            (constant literal 0)
+//   vec_set_index_three(v: &mut vector<u64>):
+//     writes: {Formal(0)[3]}            (constant literal 3)
+//   vec_set_two_indices(v: &mut vector<u64>):
+//     writes: {Formal(0)[0], Formal(0)[1]}  (both kept, same block)
+//   vec_set_via_local(v: &mut vector<u64>):
+//     writes: {Formal(0)[5]}            (constant propagated through local)
+//   vec_set_runtime_index(v: &mut vector<u64>, i: u64):
+//     writes: {Formal(0)[_]}            (runtime param → unknown)
+//   vec_set_u8_index(v: &mut vector<u64>):
+//     writes: {Formal(0)[2]}            (constant u64 value 2)
+//   vec_push_always_unknown(v: &mut vector<u64>):
+//     writes: {Formal(0)[_]}            (push_back always unknown index)
+//   vec_mutate_field_const_index(v: &mut vector<Point>):
+//     writes: {Formal(0)[0].x}          (constant index → precise field)
+//   vec_mutate_field_runtime_index(v: &mut vector<Point>, i: u64):
+//     writes: {Formal(0)[_]/*}          (runtime index → wildcard)
+//   vec_mutate_two_fields_const(v: &mut vector<Point>):
+//     writes: {Formal(0)[1].x, Formal(0)[1].y}  (both fields precise)
+//   df_add_const_key(reg: &mut Registry):
+//     writes: {Formal(0)/{5}}           (constant dynamic field key)
+//   df_add_runtime_key(reg: &mut Registry, key: u64, value: u64):
+//     writes: {Formal(0)/{_}}           (runtime key → unknown)
+//   df_remove_const_key(reg: &mut Registry):
+//     writes: {Formal(0)/{10}}          (constant remove key)
+//   df_mutate_const_key(reg: &mut Registry):
+//     writes: {Formal(0)/{7}}           (constant key → strong update)
+//   df_add_bool_key(reg: &mut Registry):
+//     writes: {Formal(0)/{true}}        (boolean constant key)
+//   df_add_two_keys(reg: &mut Registry):
+//     writes: {Formal(0)/{1}, Formal(0)/{2}}  (both kept, same block)
+//   dof_add_const_key(reg: &mut Registry, child: Child):
+//     writes: {Formal(0)/{3}}           (constant dynamic object field key)
+//   dof_mutate_const_key(reg: &mut Registry):
+//     writes: {Formal(0)/{42}.v}        (constant key → precise field, strong update)
+//   dof_add_runtime_key(reg: &mut Registry, key: u64, child: Child):
+//     writes: {Formal(0)/{_}}           (runtime key → unknown)
+//   df_add_key_via_local(reg: &mut Registry):
+//     writes: {Formal(0)/{99}}          (constant propagated through local)
+#[test]
+fn test_write_set_constant_values() {
+    let modules = compile_fixture();
+    let param_counts = build_param_counts(&modules);
+    let bytecode = to_stackless(modules);
+    insta::assert_snapshot!(format_module(&bytecode, &param_counts, "constant_values"));
+}
+
 // ---------- dynamic_fields ----------
 
 // Expected:
