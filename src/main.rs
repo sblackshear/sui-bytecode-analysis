@@ -63,9 +63,9 @@ enum Commands {
         #[arg(short, long)]
         path: PathBuf,
 
-        /// Show only entrypoints (skip non-entrypoint functions)
+        /// Show all functions including non-entrypoints
         #[arg(long)]
-        entrypoints_only: bool,
+        all_functions: bool,
     },
 }
 
@@ -136,7 +136,7 @@ fn format_signature_token(
 }
 
 /// Run the SummarizePackage command.
-fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
+fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
     if !bytecode_dir.exists() {
         anyhow::bail!("no bytecode_modules/ in {}", path.display());
@@ -204,7 +204,11 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     m.name.as_str() == module_name.as_str() && f.as_str() == func_name.as_str()
                 });
 
-                if entrypoints_only && !is_entrypoint {
+                // Include init functions as entrypoints
+                let is_init = func_name.as_str() == "init";
+                let should_display = all_functions || is_entrypoint || is_init;
+
+                if !should_display {
                     continue;
                 }
 
@@ -236,8 +240,8 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
 
                 let summary = write_set::analyze(func, num_params);
 
-                // Skip functions with no writes and no ownership flows (unless entrypoint)
-                if summary.writes.is_empty() && summary.ownership_flows.is_empty() && !is_entrypoint {
+                // Skip functions with no writes and no ownership flows (unless entrypoint or init)
+                if summary.writes.is_empty() && summary.ownership_flows.is_empty() && !is_entrypoint && !is_init {
                     continue;
                 }
 
@@ -253,7 +257,7 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     format!("{}::{}", module_name, func_name)
                 };
 
-                let status = if !is_entrypoint { " [not an entrypoint]" } else { "" };
+                let status = if all_functions && !is_entrypoint && !is_init { " [not an entrypoint]" } else { "" };
                 println!("{}{}", sig, status);
 
                 // Create a mapping function to replace Formal(N) with pN
@@ -355,7 +359,7 @@ fn main() -> Result<()> {
         }
         Commands::SummarizePackage {
             path,
-            entrypoints_only,
-        } => run_summarize_package(path, entrypoints_only),
+            all_functions,
+        } => run_summarize_package(path, all_functions),
     }
 }
