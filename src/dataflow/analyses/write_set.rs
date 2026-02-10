@@ -259,8 +259,19 @@ impl TransferFunctions for WriteSet {
             Instruction::AssignReg { lhs, rhs } => {
                 match rhs {
                     // Load from local: reg_aliases[r] = local_aliases[loc]
+                    //
+                    // Move / Borrow: the value (or a reference to it)
+                    // still corresponds to the same formal, so aliases
+                    // propagate.
+                    //
+                    // Copy on a *reference* type: copying a ref yields
+                    // another ref to the same data — aliases propagate.
+                    //
+                    // Copy on a *by-value* type: Move performs a deep
+                    // copy.  The resulting value is independent of the
+                    // original, so we break aliasing (empty set).
                     RValue::Local {
-                        op: LocalOp::Move | LocalOp::Copy | LocalOp::Borrow(_),
+                        op: LocalOp::Move | LocalOp::Borrow(_),
                         arg,
                     } => {
                         let aliases = state.local_aliases.get(arg).cloned().unwrap_or_default();
@@ -271,6 +282,28 @@ impl TransferFunctions for WriteSet {
                             .unwrap_or(Value::Unknown);
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, aliases);
+                            state.reg_values.insert(r.name, val);
+                        }
+                    }
+                    RValue::Local {
+                        op: LocalOp::Copy,
+                        arg,
+                    } => {
+                        let val = state
+                            .local_values
+                            .get(arg)
+                            .cloned()
+                            .unwrap_or(Value::Unknown);
+                        if let Some(r) = lhs.first() {
+                            if is_by_value(&r.ty) {
+                                // Deep copy — independent value, no aliasing.
+                                state.reg_aliases.insert(r.name, AliasSet::default());
+                            } else {
+                                // Reference copy — still points to the same data.
+                                let aliases =
+                                    state.local_aliases.get(arg).cloned().unwrap_or_default();
+                                state.reg_aliases.insert(r.name, aliases);
+                            }
                             state.reg_values.insert(r.name, val);
                         }
                     }
@@ -381,11 +414,13 @@ impl WriteSet {
                 }
             }
 
-            // ── ReadRef: pass through aliases ───────────────────────
+            // ── ReadRef: deep copy, breaks aliasing ──────────────────
+            // In Move, `*ref` produces a deep copy of the referent.
+            // The resulting value is independent — mutations to the
+            // copy are NOT writes to the original.
             DataOp::ReadRef => {
-                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
-                    let aliases = resolve_trivial(state, base);
-                    state.reg_aliases.insert(r.name, aliases);
+                if let Some(r) = lhs.first() {
+                    state.reg_aliases.insert(r.name, AliasSet::default());
                     state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
