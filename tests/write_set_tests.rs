@@ -304,6 +304,32 @@ fn test_write_set_constant_values() {
     insta::assert_snapshot!(format_module(&bytecode, &param_counts, "constant_values"));
 }
 
+// ---------- read_ref ----------
+//
+// Tests the ReadRef aliasing false positive.
+//
+// In Move, `*ref` produces a deep copy.  Consuming or mutating the copy
+// should NOT appear as a write to the original.  The analysis currently
+// propagates aliases through ReadRef, so every function in this module
+// reports spurious writes.
+//
+// Expected (ideal — once ReadRef is fixed):
+//   copy_field_then_consume(p: &Pair):     writes = {}
+//   copy_whole_then_consume(p: &Pair):     writes = {}
+//   copy_then_mutate(p: &Pair):            writes = {}
+//
+// Actual (current — false positives):
+//   copy_field_then_consume:   writes includes Formal(0).x
+//   copy_whole_then_consume:   writes includes Formal(0)
+//   copy_then_mutate:          writes includes Formal(0).x
+#[test]
+fn test_write_set_read_ref() {
+    let modules = compile_fixture();
+    let param_counts = build_param_counts(&modules);
+    let bytecode = to_stackless(modules);
+    insta::assert_snapshot!(format_module(&bytecode, &param_counts, "read_ref"));
+}
+
 // ---------- dynamic_fields ----------
 
 // Expected:
