@@ -69,6 +69,33 @@ enum Commands {
     },
 }
 
+/// Resolve a SignatureToken to a human-readable type name.
+fn resolve_type_name(module: &move_binary_format::CompiledModule, token: &move_binary_format::file_format::SignatureToken) -> String {
+    use move_binary_format::file_format::SignatureToken as ST;
+
+    match token {
+        ST::Bool => "bool".to_string(),
+        ST::U8 => "u8".to_string(),
+        ST::U64 => "u64".to_string(),
+        ST::U128 => "u128".to_string(),
+        ST::U16 => "u16".to_string(),
+        ST::U32 => "u32".to_string(),
+        ST::U256 => "u256".to_string(),
+        ST::Address => "address".to_string(),
+        ST::Signer => "signer".to_string(),
+        ST::Vector(inner) => {
+            format!("vector<{}>", resolve_type_name(module, inner))
+        }
+        ST::Reference(ref_) => {
+            format!("&{}", resolve_type_name(module, ref_))
+        }
+        ST::MutableReference(ref_) => {
+            format!("&mut {}", resolve_type_name(module, ref_))
+        }
+        _ => format!("{:?}", token), // Fallback for other variants
+    }
+}
+
 /// Run the SummarizePackage command.
 fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
@@ -142,25 +169,32 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     continue;
                 }
 
-                // Get parameter count from compiled module signature
+                // Get parameter types from compiled module signature
                 let compiled_module = modules.iter().find(|m| {
                     m.self_id().name().as_str() == module_name.as_str()
                 });
-                let num_params = if let Some(mod_) = compiled_module {
-                    mod_.function_defs()
+
+                let (param_types, num_params) = if let Some(mod_) = compiled_module {
+                    let result = mod_.function_defs()
                         .iter()
                         .find_map(|func_def| {
                             let handle = mod_.function_handle_at(func_def.function);
                             if mod_.identifier_at(handle.name).as_str() == func_name.as_str() {
-                                Some(mod_.signature_at(handle.parameters).0.len())
+                                let sig = mod_.signature_at(handle.parameters);
+                                let types: Vec<String> = sig.0.iter().map(|ty| {
+                                    resolve_type_name(mod_, ty)
+                                }).collect();
+                                Some((types, sig.0.len()))
                             } else {
                                 None
                             }
                         })
-                        .unwrap_or(0)
+                        .unwrap_or_else(|| (Vec::new(), 0));
+                    result
                 } else {
-                    0
+                    (Vec::new(), 0)
                 };
+
                 let summary = write_set::analyze(func, num_params);
 
                 // Skip functions with no writes and no ownership flows (unless entrypoint)
@@ -168,15 +202,45 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     continue;
                 }
 
-                // Format function signature with parameter count
-                let sig = if num_params > 0 {
-                    format!("{}::{}({} params)", module_name, func_name, num_params)
+                // Format function signature with full parameter types
+                let sig = if !param_types.is_empty() {
+                    let params_str = param_types.iter()
+                        .enumerate()
+                        .map(|(i, ty)| {
+                            // Simplify type names (remove module prefix if in same module)
+                            let ty = if ty.contains("::") && ty.starts_with(&format!("{}::", module_name)) {
+                                ty.split("::").last().unwrap_or(ty).to_string()
+                            } else {
+                                ty.clone()
+                            };
+                            format!("param{}: {}", i, ty)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{}::{}({})", module_name, func_name, params_str)
                 } else {
                     format!("{}::{}", module_name, func_name)
                 };
 
                 let status = if !is_entrypoint { " [not an entrypoint]" } else { "" };
                 println!("{}{}", sig, status);
+
+                // Create a mapping function to replace Formal(N) with TypeName(N)
+                let format_path = |path_str: &str| -> String {
+                    let mut result = path_str.to_string();
+                    // Replace Formal(N) with TypeName(N)
+                    for (i, ty) in param_types.iter().enumerate() {
+                        let formal_pattern = format!("Formal({})", i);
+                        let ty_name = if ty.contains("::") {
+                            ty.split("::").last().unwrap_or(ty).to_string()
+                        } else {
+                            ty.clone()
+                        };
+                        result = result.replace(&formal_pattern, &format!("{}({})", ty_name, i));
+                    }
+                    // Convert / to .
+                    result.replace("/", ".")
+                };
 
                 // Filter writes: only show those rooted in formals
                 let all_writes = summary.writes.iter_paths();
@@ -191,9 +255,8 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                 if !formal_writes.is_empty() {
                     println!("  writes:");
                     for (path, _) in formal_writes {
-                        // Convert path format: replace / with .
                         let path_str = format!("{}", path);
-                        let formatted = path_str.replace("/", ".");
+                        let formatted = format_path(&path_str);
                         println!("    {}", formatted);
                     }
                 }
@@ -213,14 +276,15 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                             " (returned)".to_string()
                         } else if path_str.starts_with("Formal(") {
                             if let Some(idx) = path_str.strip_prefix("Formal(").and_then(|s| s.split(')').next()) {
-                                format!(" (from formal {})", idx)
+                                format!(" (from param{})", idx)
                             } else {
                                 String::new()
                             }
                         } else {
                             String::new()
                         };
-                        println!("    {}{}", path_str, note);
+                        let formatted = format_path(&path_str);
+                        println!("    {}{}", formatted, note);
                     }
                 }
             }
