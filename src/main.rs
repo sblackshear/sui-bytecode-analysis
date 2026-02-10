@@ -81,28 +81,15 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
         anyhow::bail!("no modules found");
     }
 
-    // Build param counts from compiled modules
-    let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for module in &modules {
-        let self_id = module.self_id();
-        let module_name = self_id.name().to_string();
-        for func_def in module.function_defs() {
-            let handle = module.function_handle_at(func_def.function);
-            let func_name = module.identifier_at(handle.name).to_string();
-            let sig = module.signature_at(handle.parameters);
-            param_counts.insert((module_name.clone(), func_name), sig.0.len());
-        }
-    }
-
     // Get object metadata
     let object_meta = object_metadata::analyze(&modules)?;
     if !object_meta.is_empty() {
         println!("=== Object Metadata ===");
         for (obj_id, metadata) in &object_meta {
-            println!("{}", obj_id);
-            print!("  Ownership: [");
+            let type_name = format!("{}::{}", obj_id.module_id.name, obj_id.type_name);
+            println!("{}", type_name);
             let ownerships: Vec<String> = metadata.ownership.iter().map(|o| o.to_string()).collect();
-            println!("{}", ownerships.join(", "));
+            println!("  Ownership: {}", ownerships.join(", "));
             println!("  Singleton: {}", metadata.singleton);
             println!("  Dynamic fields: {}", metadata.dynamic_fields);
         }
@@ -155,11 +142,25 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     continue;
                 }
 
-                let num_params = param_counts
-                    .get(&(module_name.to_string(), func_name.to_string()))
-                    .copied()
-                    .unwrap_or(0);
-
+                // Get parameter count from compiled module signature
+                let compiled_module = modules.iter().find(|m| {
+                    m.self_id().name().as_str() == module_name.as_str()
+                });
+                let num_params = if let Some(mod_) = compiled_module {
+                    mod_.function_defs()
+                        .iter()
+                        .find_map(|func_def| {
+                            let handle = mod_.function_handle_at(func_def.function);
+                            if mod_.identifier_at(handle.name).as_str() == func_name.as_str() {
+                                Some(mod_.signature_at(handle.parameters).0.len())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let summary = write_set::analyze(func, num_params);
 
                 // Skip functions with no writes and no ownership flows (unless entrypoint)
@@ -167,22 +168,59 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     continue;
                 }
 
-                let status = if is_entrypoint { "" } else { "  [not an entrypoint]" };
-                println!("{}::{}  ({} params){}", module_name, func_name, num_params, status);
+                // Format function signature with parameter count
+                let sig = if num_params > 0 {
+                    format!("{}::{}({} params)", module_name, func_name, num_params)
+                } else {
+                    format!("{}::{}", module_name, func_name)
+                };
 
-                if !summary.writes.is_empty() {
+                let status = if !is_entrypoint { " [not an entrypoint]" } else { "" };
+                println!("{}{}", sig, status);
+
+                // Filter writes: only show those rooted in formals
+                let all_writes = summary.writes.iter_paths();
+                let formal_writes: Vec<_> = all_writes
+                    .into_iter()
+                    .filter(|(path, _)| {
+                        let path_str = format!("{}", path);
+                        path_str.starts_with("Formal(")
+                    })
+                    .collect();
+
+                if !formal_writes.is_empty() {
                     println!("  writes:");
-                    for (path, _) in summary.writes.iter_paths() {
-                        println!("    {}", path);
+                    for (path, _) in formal_writes {
+                        // Convert path format: replace / with .
+                        let path_str = format!("{}", path);
+                        let formatted = path_str.replace("/", ".");
+                        println!("    {}", formatted);
                     }
                 }
 
                 for (ownership, trie) in &summary.ownership_flows {
-                    if !trie.is_empty() {
-                        println!("  {}:", ownership);
-                        for (path, _) in trie.iter_paths() {
-                            println!("    {}", path);
-                        }
+                    if trie.is_empty() {
+                        continue;
+                    }
+
+                    println!("  {}:", ownership);
+                    for (path, _) in trie.iter_paths() {
+                        let path_str = format!("{}", path);
+                        // Indicate origin: formal, created, or returned
+                        let note = if path_str.starts_with("Pack") {
+                            " (created)".to_string()
+                        } else if path_str.starts_with("CallReturn") {
+                            " (returned)".to_string()
+                        } else if path_str.starts_with("Formal(") {
+                            if let Some(idx) = path_str.strip_prefix("Formal(").and_then(|s| s.split(')').next()) {
+                                format!(" (from formal {})", idx)
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        println!("    {}{}", path_str, note);
                     }
                 }
             }
