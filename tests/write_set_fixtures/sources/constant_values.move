@@ -22,6 +22,11 @@ module test_addr::constant_values {
         v: u64,
     }
 
+    public struct Container has store {
+        index: u64,
+        key: u64,
+    }
+
     // ── Constant vector indices ────────────────────────────────────────
 
     // Literal constant index → should produce [0]
@@ -164,5 +169,34 @@ module test_addr::constant_values {
     public fun df_add_key_via_local(reg: &mut Registry) {
         let k: u64 = 99;
         dynamic_field::add<u64, u64>(&mut reg.id, k, 0);
+    }
+
+    // ── Constant propagation through fields ────────────────────────────────
+
+    /// Store constant 5 in struct field, read it back, use as vector index.
+    /// Tests that constants propagate through field read-back.
+    /// Expected writes: Formal(0).index, Formal(1)[5]
+    public fun field_to_vec_index(container: &mut Container, v: &mut vector<u64>) {
+        container.index = 5;
+        let i = container.index;
+        *v.borrow_mut(i) = 42;
+    }
+
+    /// Store constant 10 in field, read it back, use as dynamic field key.
+    /// Expected writes: Formal(0).key, Formal(1)/{10}
+    public fun field_to_df_key(container: &mut Container, reg: &mut Registry) {
+        container.key = 10;
+        let k = container.key;
+        dynamic_field::add<u64, u64>(&mut reg.id, k, 100);
+    }
+
+    /// Copy a constant into an object field, then transfer the object.
+    /// Tests interaction between constant writes and ownership tracking.
+    /// Expected writes: Formal(0).v
+    /// Expected Owned: Formal(0)
+    public fun copy_to_transferred_object(obj: Child, ctx: &mut TxContext) {
+        let mut child = obj;
+        child.v = 42;
+        transfer::public_transfer(child, ctx.sender());
     }
 }

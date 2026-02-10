@@ -1,7 +1,13 @@
 ---
 source: tests/write_set_tests.rs
+assertion_line: 304
 expression: "format_module(&bytecode, &param_counts, \"constant_values\")"
 ---
+Function: constant_values::copy_to_transferred_object (2 params)
+  writes: {Formal(0): Tracked, CallReturn{B0,9,0}: Tracked}
+  ownership_flows:
+    Owned: {Formal(0): Tracked}
+
 Function: constant_values::df_add_bool_key (1 params)
   writes: {Formal(0)/{true}: Tracked}
   ownership_flows: {}
@@ -40,6 +46,14 @@ Function: constant_values::dof_add_runtime_key (3 params)
 
 Function: constant_values::dof_mutate_const_key (1 params)
   writes: {Formal(0)/{42}.v: Tracked}
+  ownership_flows: {}
+
+Function: constant_values::field_to_df_key (2 params)
+  writes: {Formal(0).key: Tracked, Formal(1)/{_}: Tracked}
+  ownership_flows: {}
+
+Function: constant_values::field_to_vec_index (2 params)
+  writes: {Formal(0).index: Tracked, Formal(1)[_]: Tracked}
   ownership_flows: {}
 
 Function: constant_values::vec_mutate_field_const_index (1 params)

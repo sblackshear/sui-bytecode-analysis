@@ -47,7 +47,12 @@ impl Value {
             MoveValue::U32(n) => Value::Constant(Constant::Num(*n as u128)),
             MoveValue::U64(n) => Value::Constant(Constant::Num(*n as u128)),
             MoveValue::U128(n) => Value::Constant(Constant::Num(*n)),
-            _ => Value::Unknown,
+            MoveValue::Address(_) => Value::Unknown,
+            MoveValue::Signer(_) => Value::Unknown,
+            MoveValue::Vector(_) => Value::Unknown,
+            MoveValue::Struct(_) => Value::Unknown,
+            MoveValue::U256(_) => Value::Unknown,
+            MoveValue::Variant(_) => Value::Unknown,
         }
     }
 
@@ -82,7 +87,13 @@ impl Value {
             normalized::Type::U128 => bcs::from_bytes::<u128>(&c.data)
                 .map(|n| Value::Constant(Constant::Num(n)))
                 .unwrap_or(Value::Unknown),
-            _ => Value::Unknown,
+            normalized::Type::Address => Value::Unknown,
+            normalized::Type::Signer => Value::Unknown,
+            normalized::Type::Datatype(_) => Value::Unknown,
+            normalized::Type::Vector(_) => Value::Unknown,
+            normalized::Type::TypeParameter(_) => Value::Unknown,
+            normalized::Type::Reference(_, _) => Value::Unknown,
+            normalized::Type::U256 => Value::Unknown,
         }
     }
 
