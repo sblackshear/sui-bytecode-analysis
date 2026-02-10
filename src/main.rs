@@ -298,22 +298,58 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                     println!("  {}:", ownership);
                     for (path, _) in trie.iter_paths() {
                         let path_str = format!("{}", path);
-                        // Indicate origin: formal, created, or returned
-                        let note = if path_str.starts_with("Pack") {
-                            " (created)".to_string()
-                        } else if path_str.starts_with("CallReturn") {
-                            " (returned)".to_string()
-                        } else if path_str.starts_with("Formal(") {
-                            if let Some(idx) = path_str.strip_prefix("Formal(").and_then(|s| s.split(')').next()) {
-                                format!(" (from param{})", idx)
+
+                        // Extract root and remainder
+                        let (root, remainder) = if let Some(slash_pos) = path_str.find('/') {
+                            (&path_str[..slash_pos], &path_str[slash_pos..])
+                        } else {
+                            (path_str.as_str(), "")
+                        };
+
+                        // Determine display type and origin note
+                        let (type_display, origin_note) = if root.starts_with("Formal(") {
+                            // Extract formal index
+                            if let Some(idx_str) = root.strip_prefix("Formal(").and_then(|s| s.split(')').next()) {
+                                if let Ok(idx) = idx_str.parse::<usize>() {
+                                    let type_str = if idx < param_types.len() {
+                                        // Remove reference prefixes for cleaner display
+                                        let ty = &param_types[idx];
+                                        if ty.starts_with("&mut ") {
+                                            ty[5..].to_string()
+                                        } else if ty.starts_with("&") {
+                                            ty[1..].to_string()
+                                        } else {
+                                            ty.clone()
+                                        }
+                                    } else {
+                                        format!("p{}", idx)
+                                    };
+                                    (type_str, format!(" (from formal p{})", idx))
+                                } else {
+                                    (root.to_string(), String::new())
+                                }
                             } else {
-                                String::new()
+                                (root.to_string(), String::new())
                             }
+                        } else if root.starts_with("Pack") {
+                            (root.to_string(), " (created)".to_string())
+                        } else if root.starts_with("CallReturn") {
+                            (root.to_string(), " (returned)".to_string())
+                        } else {
+                            (root.to_string(), String::new())
+                        };
+
+                        // Format the remainder
+                        let formatted_remainder = if !remainder.is_empty() {
+                            let mut result = remainder.to_string();
+                            // Convert / to .
+                            result = result.replace("/", ".");
+                            result
                         } else {
                             String::new()
                         };
-                        let formatted = format_path(&path_str);
-                        println!("    {}{}", formatted, note);
+
+                        println!("    {}{}{}", type_display, formatted_remainder, origin_note);
                     }
                 }
             }
