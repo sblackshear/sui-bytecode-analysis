@@ -69,6 +69,72 @@ enum Commands {
     },
 }
 
+/// Format a SignatureToken for display
+fn format_signature_token(
+    token: &move_binary_format::file_format::SignatureToken,
+    module: &move_binary_format::CompiledModule,
+    current_module: &str,
+) -> String {
+    use move_binary_format::file_format::SignatureToken as ST;
+
+    match token {
+        ST::Bool => "bool".to_string(),
+        ST::U8 => "u8".to_string(),
+        ST::U16 => "u16".to_string(),
+        ST::U32 => "u32".to_string(),
+        ST::U64 => "u64".to_string(),
+        ST::U128 => "u128".to_string(),
+        ST::U256 => "u256".to_string(),
+        ST::Address => "address".to_string(),
+        ST::Signer => "signer".to_string(),
+        ST::Vector(inner) => {
+            format!("vector<{}>", format_signature_token(inner, module, current_module))
+        }
+        ST::Reference(ref_) => {
+            format!("&{}", format_signature_token(ref_, module, current_module))
+        }
+        ST::MutableReference(ref_) => {
+            format!("&mut {}", format_signature_token(ref_, module, current_module))
+        }
+        ST::TypeParameter(idx) => format!("T{}", idx),
+        ST::Datatype(datatype_idx) => {
+            // Resolve datatype to module::typename
+            let datatype_handle = module.datatype_handle_at(*datatype_idx);
+            let module_handle = module.module_handle_at(datatype_handle.module);
+
+            // Check if this is a type from the current module
+            if module_handle == module.self_handle() {
+                module.identifier_at(datatype_handle.name).to_string()
+            } else {
+                let module_name = module.identifier_at(module_handle.name);
+                let datatype_name = module.identifier_at(datatype_handle.name);
+                format!("{}::{}", module_name, datatype_name)
+            }
+        }
+        ST::DatatypeInstantiation(inst) => {
+            // DatatypeInstantiation is a Box<(DatatypeHandleIndex, Vec<SignatureToken>)>
+            let (datatype_idx, type_args) = &**inst;
+            let datatype_handle = module.datatype_handle_at(*datatype_idx);
+            let module_handle = module.module_handle_at(datatype_handle.module);
+
+            let base_name = if module_handle == module.self_handle() {
+                module.identifier_at(datatype_handle.name).to_string()
+            } else {
+                let module_name = module.identifier_at(module_handle.name);
+                let datatype_name = module.identifier_at(datatype_handle.name);
+                format!("{}::{}", module_name, datatype_name)
+            };
+
+            let formatted_args: Vec<String> = type_args
+                .iter()
+                .map(|ty| format_signature_token(ty, module, current_module))
+                .collect();
+
+            format!("{}<{}>", base_name, formatted_args.join(", "))
+        }
+    }
+}
+
 /// Run the SummarizePackage command.
 fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
@@ -142,25 +208,30 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     continue;
                 }
 
-                // Get function parameters from compiled module
+                // Get function parameters from normalized module
                 let compiled_module = modules.iter().find(|m| {
                     m.self_id().name().as_str() == module_name.as_str()
                 });
 
-                let num_params = if let Some(mod_) = compiled_module {
-                    mod_.function_defs()
+                let (param_types, num_params) = if let Some(mod_) = compiled_module {
+                    let params = mod_.function_defs()
                         .iter()
                         .find_map(|func_def| {
                             let handle = mod_.function_handle_at(func_def.function);
                             if mod_.identifier_at(handle.name).as_str() == func_name.as_str() {
-                                Some(mod_.signature_at(handle.parameters).0.len())
+                                let sig = mod_.signature_at(handle.parameters);
+                                let types: Vec<String> = sig.0.iter()
+                                    .map(|token| format_signature_token(token, mod_, module_name.as_str()))
+                                    .collect();
+                                Some((types, sig.0.len()))
                             } else {
                                 None
                             }
                         })
-                        .unwrap_or(0)
+                        .unwrap_or_else(|| (Vec::new(), 0));
+                    params
                 } else {
-                    0
+                    (Vec::new(), 0)
                 };
 
                 let summary = write_set::analyze(func, num_params);
@@ -170,10 +241,11 @@ fn run_summarize_package(path: PathBuf, entrypoints_only: bool) -> Result<()> {
                     continue;
                 }
 
-                // Format function signature: module::function(p0: Type, p1: Type, ...)
-                let sig = if num_params > 0 {
-                    let params = (0..num_params)
-                        .map(|i| format!("p{}: Type", i))
+                // Format function signature with actual types
+                let sig = if !param_types.is_empty() {
+                    let params = param_types.iter()
+                        .enumerate()
+                        .map(|(i, ty)| format!("p{}: {}", i, ty))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("{}::{}({})", module_name, func_name, params)
