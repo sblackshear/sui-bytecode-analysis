@@ -3,7 +3,7 @@ source: tests/write_set_tests.rs
 expression: "format_module(&bytecode, &param_counts, \"constant_values\")"
 ---
 Function: constant_values::copy_to_transferred_object (2 params)
-  writes: {Formal(0): Tracked, CallReturn{B0,9,0}: Tracked}
+  writes: {Formal(0).v: Tracked}
   ownership_flows:
     Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "constant_values" }, name: "Child", type_arguments: [] }))}
 

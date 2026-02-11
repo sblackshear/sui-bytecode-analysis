@@ -330,6 +330,25 @@ fn test_write_set_read_ref() {
     insta::assert_snapshot!(format_module(&bytecode, &param_counts, "read_ref"));
 }
 
+// ---------- options ----------
+//
+// Tests for option function models (destroy_some, extract).
+//
+// Expected:
+//   destroy_some_then_transfer(obj: MyObj, recipient: address):
+//     writes: {Formal(0), Formal(1)}
+//     ownership_flows: Owned → {Formal(0).inner[0]}
+//   extract_then_transfer(obj: &mut MyObj, recipient: address):
+//     writes: {Formal(0).inner[0], Formal(1)}
+//     ownership_flows: Owned → {Formal(0).inner[0]}
+#[test]
+fn test_write_set_options() {
+    let modules = compile_fixture();
+    let param_counts = build_param_counts(&modules);
+    let bytecode = to_stackless(modules);
+    insta::assert_snapshot!(format_module(&bytecode, &param_counts, "options"));
+}
+
 // ---------- dynamic_fields ----------
 
 // Expected:

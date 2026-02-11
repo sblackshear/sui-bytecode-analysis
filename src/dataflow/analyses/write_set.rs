@@ -542,9 +542,38 @@ impl WriteSet {
                 }
             }
 
-            // ── Unpack / UnpackVariant*: destructures → fresh values
-            DataOp::Unpack(_)
-            | DataOp::UnpackVariant(_)
+            // ── Unpack: destructure struct → alias each field to base.field
+            DataOp::Unpack(struct_ref) => {
+                if let Some(base) = args.first() {
+                    let base_aliases = resolve_trivial(state, base);
+                    let field_names: Vec<Symbol> =
+                        struct_ref.struct_.fields.0.keys().copied().collect();
+                    for (i, r) in lhs.iter().enumerate() {
+                        if let Some(&fname) = field_names.get(i) {
+                            let extended: AliasSet = base_aliases
+                                .iter()
+                                .map(|ap| {
+                                    let mut ext = ap.clone();
+                                    ext.add_offset(Offset::field(fname));
+                                    ext
+                                })
+                                .collect();
+                            state.reg_aliases.insert(r.name, extended);
+                        } else {
+                            state.reg_aliases.insert(r.name, AliasSet::default());
+                        }
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                } else {
+                    for r in lhs {
+                        state.reg_aliases.insert(r.name, AliasSet::default());
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                }
+            }
+
+            // ── UnpackVariant*: destructures → fresh values
+            DataOp::UnpackVariant(_)
             | DataOp::UnpackVariantImmRef(_)
             | DataOp::UnpackVariantMutRef(_) => {
                 for r in lhs {
@@ -583,13 +612,19 @@ impl WriteSet {
             return;
         }
 
-        // 1. Conservative write handling: for each arg that is by-value or
-        //    &mut, add its aliases to the write set (the callee may write
-        //    through it).
+        // 1. Conservative write handling: for each &mut arg, assume the
+        //    callee may write through it.  For by-value args, only record
+        //    a write when the callee returns something (lhs is non-empty);
+        //    a void-returning callee that consumes a value is almost
+        //    certainly destroying it, not writing back to the original
+        //    location.  A better heuristic would check whether any return
+        //    type is a struct (could carry part of the consumed value), but
+        //    interprocedural analysis is the proper fix.
+        let void_call = lhs.is_empty();
         for arg in args {
             if let Trivial::Register(r) = arg {
                 let ty: &Type = &r.ty;
-                if is_by_value(ty) || is_mut_ref(ty) {
+                if is_mut_ref(ty) || (is_by_value(ty) && !void_call) {
                     let aliases = state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
                     record_writes(&mut state.writes, &aliases);
                 }
@@ -754,6 +789,30 @@ impl WriteSet {
 
         let fn_name = target.1.as_str();
         match fn_name {
+            // destroy_some(Option<E>) -> E
+            //   Option is consumed by value.  Return value aliases opt[0]
+            //   so downstream ownership flows trace back to the original
+            //   container.  No write recorded (the option is consumed, not
+            //   mutated in place).
+            "destroy_some" => {
+                if let Some(opt_arg) = args.first() {
+                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    let extended: AliasSet = opt_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut ext = ap.clone();
+                            ext.add_offset(index_zero.clone());
+                            ext
+                        })
+                        .collect();
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, extended);
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                }
+                true
+            }
+
             // extract(&mut Option<E>) -> E
             // swap(&mut Option<E>, E) -> E
             //   Write: opt[0].  Return value aliases opt[0] (the element
@@ -1165,7 +1224,7 @@ mod tests {
     #[test]
     fn test_conservative_call_by_value() {
         // fun test(obj: Coin) { consume(obj); }
-        // By-value arg → conservative write on Formal(0)
+        // By-value arg to void-returning call → no write (likely consumed)
         let target = (
             normalized::ModuleId {
                 address: AccountAddress::from_hex_literal("0xabc").unwrap(),
@@ -1198,7 +1257,10 @@ mod tests {
         );
         let summary = analyze(&func, 1);
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(summary.writes.get_access_path(&formal0).is_some());
+        assert!(
+            summary.writes.get_access_path(&formal0).is_none(),
+            "by-value arg to void call should not be written"
+        );
     }
 
     #[test]
@@ -1311,9 +1373,10 @@ mod tests {
                             args: vec![],
                         },
                     },
-                    // consume(r0) — by-value, so writes CallReturn{B0,0,0}
+                    // transform(r0) -> r1 — by-value to non-void call,
+                    // so writes CallReturn{B0,0,0}
                     Instruction::AssignReg {
-                        lhs: vec![],
+                        lhs: vec![make_reg(1)],
                         rhs: RValue::Call {
                             target: consume_target,
                             args: vec![trivial_reg(0)],
