@@ -410,51 +410,20 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                     println!("  {}:", ownership);
                     for (path, ty) in set.iter() {
                         let path_str = format!("{}", path);
-
-                        // Extract root and remainder
-                        let (root, remainder) = if let Some(slash_pos) = path_str.find('/') {
-                            (&path_str[..slash_pos], &path_str[slash_pos..])
-                        } else {
-                            (path_str.as_str(), "")
-                        };
-
-                        // Format the type for display
                         let type_display = format_type_for_display(ty, module_name.as_str());
 
-                        // Determine origin note
-                        let origin_note = if root.starts_with("Formal(") {
-                            // Extract formal index for formal origins
-                            if let Some(idx_str) = root
-                                .strip_prefix("Formal(")
-                                .and_then(|s| s.split(')').next())
-                            {
-                                if let Ok(idx) = idx_str.parse::<usize>() {
-                                    format!(" (from formal p{})", idx)
-                                } else {
-                                    String::new()
-                                }
-                            } else {
-                                String::new()
-                            }
-                        } else if root.starts_with("Pack") {
-                            " (created)".to_string()
-                        } else if root.starts_with("CallReturn") {
-                            " (returned)".to_string()
+                        // Determine origin based on root kind.
+                        let root_prefix = path_str.split('/').next().unwrap_or(&path_str);
+                        if root_prefix.starts_with("Formal(") {
+                            // Formal-rooted: show full path with pN notation.
+                            let formatted = format_path(&path_str);
+                            println!("    {} (from {})", type_display, formatted);
+                        } else if root_prefix.starts_with("Pack") {
+                            println!("    {} (created)", type_display);
                         } else {
-                            String::new()
-                        };
-
-                        // Format the remainder
-                        let formatted_remainder = if !remainder.is_empty() {
-                            let mut result = remainder.to_string();
-                            // Convert / to .
-                            result = result.replace("/", ".");
-                            result
-                        } else {
-                            String::new()
-                        };
-
-                        println!("    {}{}{}", type_display, formatted_remainder, origin_note);
+                            // CallReturn or other: no origin trace.
+                            println!("    {} (returned)", type_display);
+                        }
                     }
                 }
             }

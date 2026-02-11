@@ -260,6 +260,8 @@ pub struct WriteSet {
     current_label: std::cell::Cell<Label>,
     /// The Sui framework address (0x2), cached.
     sui_addr: AccountAddress,
+    /// The Move standard library address (0x1), cached.
+    std_addr: AccountAddress,
 }
 
 impl WriteSet {
@@ -267,6 +269,7 @@ impl WriteSet {
         Self {
             current_label: std::cell::Cell::new(0),
             sui_addr: sui_addr(),
+            std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
         }
     }
 }
@@ -575,6 +578,11 @@ impl WriteSet {
             return;
         }
 
+        // ── Option calls are treated as special instructions ────────────
+        if self.handle_option_call(state, lhs, target, args, label, idx) {
+            return;
+        }
+
         // 1. Conservative write handling: for each arg that is by-value or
         //    &mut, add its aliases to the write set (the callee may write
         //    through it).
@@ -636,8 +644,8 @@ impl WriteSet {
         lhs: &[Register],
         target: &(normalized::ModuleId<Symbol>, Symbol),
         args: &[Trivial],
-        label: Label,
-        idx: usize,
+        _label: Label,
+        _idx: usize,
     ) -> bool {
         if target.0.address != self.sui_addr {
             return false;
@@ -677,14 +685,12 @@ impl WriteSet {
                         .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
                         .collect();
                     record_writes(&mut state.writes, &parent_dynamic);
-                }
-                // Assign CallReturn roots to return registers (remove/remove_if_exists).
-                for (return_idx, r) in lhs.iter().enumerate() {
-                    let cr_root = Root::call_return(label, idx, return_idx);
-                    state
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
-                    state.reg_values.insert(r.name, Value::Unknown);
+                    // Alias return values to the dynamic child path
+                    // (remove/remove_if_exists return the removed value).
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, parent_dynamic);
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
                 }
                 true
             }
@@ -714,6 +720,119 @@ impl WriteSet {
                         .collect();
                     if let Some(r) = lhs.first() {
                         state.reg_aliases.insert(r.name, parent_dynamic);
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                }
+                true
+            }
+
+            _ => false,
+        }
+    }
+
+    /// Handle calls to `0x1::option::{fill, extract, swap, swap_or_fill,
+    /// borrow_mut}` with precise write semantics.
+    ///
+    /// Option is internally `{ vec: vector<Element> }` with at most one
+    /// element.  We model the content slot as `VectorIndex(Constant(0))`.
+    ///
+    /// Returns `true` if the call was handled.
+    fn handle_option_call(
+        &self,
+        state: &mut WriteSetState,
+        lhs: &[Register],
+        target: &(normalized::ModuleId<Symbol>, Symbol),
+        args: &[Trivial],
+        _label: Label,
+        _idx: usize,
+    ) -> bool {
+        if target.0.address != self.std_addr || target.0.name.as_str() != "option" {
+            return false;
+        }
+
+        let index_zero = Offset::vector_index(Value::Constant(crate::value::Constant::Num(0)));
+
+        let fn_name = target.1.as_str();
+        match fn_name {
+            // extract(&mut Option<E>) -> E
+            // swap(&mut Option<E>, E) -> E
+            //   Write: opt[0].  Return value aliases opt[0] (the element
+            //   that was inside the option), so downstream ownership flows
+            //   trace back to the original container.
+            "extract" | "swap" => {
+                if let Some(opt_arg) = args.first() {
+                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero.clone(),
+                    );
+                    // Alias the return value to opt[0].
+                    let extended: AliasSet = opt_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut ext = ap.clone();
+                            ext.add_offset(index_zero.clone());
+                            ext
+                        })
+                        .collect();
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, extended);
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                }
+                true
+            }
+
+            // fill(&mut Option<E>, E)
+            //   Write: opt[0].  No return value.
+            "fill" => {
+                if let Some(opt_arg) = args.first() {
+                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero,
+                    );
+                }
+                true
+            }
+
+            // swap_or_fill(&mut Option<E>, E) -> Option<E>
+            //   Write: opt[0].  Return value aliases the option path
+            //   itself (the old Option container).
+            "swap_or_fill" => {
+                if let Some(opt_arg) = args.first() {
+                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero,
+                    );
+                    // Alias return to the option path (the old container).
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, opt_aliases);
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                }
+                true
+            }
+
+            // borrow_mut(&mut Option<E>) -> &mut E
+            //   No immediate write; alias result to opt[0].
+            "borrow_mut" => {
+                if let Some(opt_arg) = args.first() {
+                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    let extended: AliasSet = opt_aliases
+                        .iter()
+                        .map(|ap| {
+                            let mut ext = ap.clone();
+                            ext.add_offset(index_zero.clone());
+                            ext
+                        })
+                        .collect();
+                    if let Some(r) = lhs.first() {
+                        state.reg_aliases.insert(r.name, extended);
                         state.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
@@ -1825,6 +1944,428 @@ mod tests {
         assert!(
             summary.writes.get_access_path(&write_path).is_some(),
             "Expected write at Formal(0)[3], writes: {}",
+            summary.writes
+        );
+    }
+
+    // ─── Option model tests ─────────────────────────────────────────
+
+    fn option_module_id() -> normalized::ModuleId<Symbol> {
+        normalized::ModuleId {
+            address: AccountAddress::from_hex_literal("0x1").unwrap(),
+            name: sym("option"),
+        }
+    }
+
+    /// Helper: build a call to `0x1::option::<fn_name>(args) -> lhs`.
+    fn option_call(fn_name: &str, lhs: Vec<Register>, args: Vec<Trivial>) -> Instruction {
+        Instruction::AssignReg {
+            lhs,
+            rhs: RValue::Call {
+                target: (option_module_id(), sym(fn_name)),
+                args,
+            },
+        }
+    }
+
+    /// Access path for Formal(i)[0] — the option content slot.
+    fn opt_content(formal: usize) -> AccessPath {
+        use crate::value::Constant as C;
+        AccessPath::new(
+            Root::formal(formal),
+            vec![Offset::vector_index(Value::Constant(C::Num(0)))],
+        )
+    }
+
+    #[test]
+    fn test_option_fill_writes_content() {
+        // fun test(opt: &mut Option<u64>, val: u64) { option::fill(opt, val); }
+        // Should write Formal(0)[0], NOT Formal(0) (conservative).
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 1,
+                        },
+                    },
+                    option_call("fill", vec![], vec![trivial_mut_ref_reg(0), trivial_reg(1)]),
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 2);
+        assert!(
+            summary.writes.get_access_path(&opt_content(0)).is_some(),
+            "Expected write at Formal(0)[0], writes: {}",
+            summary.writes
+        );
+        // Should NOT write Formal(0) itself (precise, not conservative).
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(
+            summary.writes.get_access_path(&formal0).is_none(),
+            "Should not write Formal(0) directly, writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_option_extract_writes_content() {
+        // fun test(opt: &mut Option<u64>): u64 { option::extract(opt) }
+        // Should write Formal(0)[0].
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    option_call(
+                        "extract",
+                        vec![make_reg(1)],
+                        vec![trivial_mut_ref_reg(0)],
+                    ),
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        assert!(
+            summary.writes.get_access_path(&opt_content(0)).is_some(),
+            "Expected write at Formal(0)[0], writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_option_swap_writes_content() {
+        // fun test(opt: &mut Option<u64>, val: u64): u64 { option::swap(opt, val) }
+        // Should write Formal(0)[0].
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 1,
+                        },
+                    },
+                    option_call(
+                        "swap",
+                        vec![make_reg(2)],
+                        vec![trivial_mut_ref_reg(0), trivial_reg(1)],
+                    ),
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 2);
+        assert!(
+            summary.writes.get_access_path(&opt_content(0)).is_some(),
+            "Expected write at Formal(0)[0], writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_option_swap_or_fill_writes_content() {
+        // fun test(opt: &mut Option<u64>, val: u64): Option<u64> {
+        //   option::swap_or_fill(opt, val)
+        // }
+        // Should write Formal(0)[0].
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 1,
+                        },
+                    },
+                    option_call(
+                        "swap_or_fill",
+                        vec![make_reg(2)],
+                        vec![trivial_mut_ref_reg(0), trivial_reg(1)],
+                    ),
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 2);
+        assert!(
+            summary.writes.get_access_path(&opt_content(0)).is_some(),
+            "Expected write at Formal(0)[0], writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_option_borrow_mut_aliases_content() {
+        // fun test(opt: &mut Option<u64>) {
+        //   let inner = option::borrow_mut(opt);
+        //   *inner = 42;
+        // }
+        // borrow_mut itself writes nothing; the WriteRef through the result
+        // should write Formal(0)[0].
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Copy local 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // r1 = option::borrow_mut(r0) — aliases Formal(0)[0]
+                    option_call(
+                        "borrow_mut",
+                        vec![make_mut_ref_reg(1)],
+                        vec![trivial_mut_ref_reg(0)],
+                    ),
+                    // WriteRef(r1, imm) — writes Formal(0)[0]
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::WriteRef,
+                            args: vec![trivial_mut_ref_reg(1), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        assert!(
+            summary.writes.get_access_path(&opt_content(0)).is_some(),
+            "Expected write at Formal(0)[0], writes: {}",
+            summary.writes
+        );
+        // Should NOT have a conservative write on Formal(0).
+        let formal0 = AccessPath::new_root(Root::formal(0));
+        assert!(
+            summary.writes.get_access_path(&formal0).is_none(),
+            "Should not write Formal(0) directly, writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_option_borrow_mut_field_write_on_inner_struct() {
+        // fun test(obj: &mut MyObj) {
+        //   // obj has field `opt: Option<Inner>`
+        //   // Inner has field `value: u64`
+        //   let opt_ref = &mut obj.opt;           // r1 aliases Formal(0).opt
+        //   let inner = option::borrow_mut(opt_ref); // r2 aliases Formal(0).opt[0]
+        //   inner.value = 42;                     // WRITE Formal(0).opt[0].value
+        // }
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Copy local 0  (obj: &mut MyObj)
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // r1 = MutBorrowField(opt, r0)  — aliases Formal(0).opt
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(1)],
+                        rhs: RValue::Data {
+                            op: DataOp::MutBorrowField(make_field_ref("MyObj", "opt")),
+                            args: vec![trivial_mut_ref_reg(0)],
+                        },
+                    },
+                    // r2 = option::borrow_mut(r1) — aliases Formal(0).opt[0]
+                    option_call(
+                        "borrow_mut",
+                        vec![make_mut_ref_reg(2)],
+                        vec![trivial_mut_ref_reg(1)],
+                    ),
+                    // r3 = MutBorrowField(value, r2) — aliases Formal(0).opt[0].value
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(3)],
+                        rhs: RValue::Data {
+                            op: DataOp::MutBorrowField(make_field_ref("Inner", "value")),
+                            args: vec![trivial_mut_ref_reg(2)],
+                        },
+                    },
+                    // WriteRef(r3, imm)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::WriteRef,
+                            args: vec![trivial_mut_ref_reg(3), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+
+        use crate::value::Constant as C;
+        // Expected write: Formal(0).opt[0].value
+        let write_path = AccessPath::new(
+            Root::formal(0),
+            vec![
+                Offset::field(sym("opt")),
+                Offset::vector_index(Value::Constant(C::Num(0))),
+                Offset::field(sym("value")),
+            ],
+        );
+        assert!(
+            summary.writes.get_access_path(&write_path).is_some(),
+            "Expected write at Formal(0).opt[0].value, writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_option_extract_then_transfer() {
+        // fun test(obj: &mut MyObj) {
+        //   let opt_ref = &mut obj.opt;
+        //   let inner = option::extract(opt_ref);
+        //   transfer::transfer(inner, @0x0);
+        // }
+        // extract aliases its return value to opt[0], so the ownership
+        // flow should trace back to Formal(0).opt[0].
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Copy local 0  (obj: &mut MyObj)
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // r1 = MutBorrowField(opt, r0) — aliases Formal(0).opt
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(1)],
+                        rhs: RValue::Data {
+                            op: DataOp::MutBorrowField(make_field_ref("MyObj", "opt")),
+                            args: vec![trivial_mut_ref_reg(0)],
+                        },
+                    },
+                    // r2 = option::extract(r1) — aliases Formal(0).opt[0]
+                    option_call(
+                        "extract",
+                        vec![make_reg(2)],
+                        vec![trivial_mut_ref_reg(1)],
+                    ),
+                    // transfer::transfer(r2, @0x0)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (sui_module_id(), sym("transfer")),
+                            args: vec![trivial_reg(2), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+
+        use crate::value::Constant as C;
+        // The extracted value aliases Formal(0).opt[0] and flows into Owned.
+        let owned_set = summary
+            .ownership_flows
+            .get(&Ownership::Owned)
+            .expect("Expected Owned ownership flow");
+        let expected_path = AccessPath::new(
+            Root::formal(0),
+            vec![
+                Offset::field(sym("opt")),
+                Offset::vector_index(Value::Constant(C::Num(0))),
+            ],
+        );
+        assert!(
+            owned_set.iter().any(|(ap, _)| ap == &expected_path),
+            "Expected Formal(0).opt[0] in Owned flows, got: {:?}",
+            owned_set
+        );
+    }
+
+    #[test]
+    fn test_option_read_only_not_intercepted() {
+        // fun test(opt: &Option<u64>): bool { option::is_some(opt) }
+        // Read-only call — should produce no writes.
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_imm_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    option_call(
+                        "is_some",
+                        vec![make_reg(1)],
+                        vec![Trivial::Register(Register {
+                            name: 0,
+                            ty: imm_ref_type(),
+                        })],
+                    ),
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+        assert!(
+            summary.writes.is_empty(),
+            "Read-only option call should produce no writes, writes: {}",
             summary.writes
         );
     }
