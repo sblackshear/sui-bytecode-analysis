@@ -16,15 +16,16 @@
 
 pub mod access_path;
 pub mod access_path_trie;
-pub mod value;
 pub mod bytecode_merger;
 pub mod call_graph;
 pub mod corpus;
 pub mod dataflow;
 pub mod entrypoints;
+pub mod graphql;
 pub mod object_metadata;
 pub mod runner;
 pub mod stub_generator;
+pub mod value;
 
 pub use bytecode_merger::BytecodeMerger;
 pub use runner::{BytecodeTestRunner, TestDiagnostics};

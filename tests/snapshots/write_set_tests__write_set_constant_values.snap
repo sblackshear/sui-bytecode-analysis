@@ -1,6 +1,5 @@
 ---
 source: tests/write_set_tests.rs
-assertion_line: 304
 expression: "format_module(&bytecode, &param_counts, \"constant_values\")"
 ---
 Function: constant_values::copy_to_transferred_object (2 params)
@@ -21,7 +20,7 @@ Function: constant_values::df_add_key_via_local (1 params)
   ownership_flows: {}
 
 Function: constant_values::df_add_runtime_key (3 params)
-  writes: {Formal(0)/{_}: Tracked}
+  writes: {Formal(0)/{Env(Formal(1))}: Tracked}
   ownership_flows: {}
 
 Function: constant_values::df_add_two_keys (1 params)
@@ -41,7 +40,7 @@ Function: constant_values::dof_add_const_key (2 params)
   ownership_flows: {}
 
 Function: constant_values::dof_add_runtime_key (3 params)
-  writes: {Formal(0)/{_}: Tracked}
+  writes: {Formal(0)/{Env(Formal(1))}: Tracked}
   ownership_flows: {}
 
 Function: constant_values::dof_mutate_const_key (1 params)
@@ -61,7 +60,7 @@ Function: constant_values::vec_mutate_field_const_index (1 params)
   ownership_flows: {}
 
 Function: constant_values::vec_mutate_field_runtime_index (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
+  writes: {Formal(0)[Env(Formal(1))].x: Tracked}
   ownership_flows: {}
 
 Function: constant_values::vec_mutate_two_fields_const (1 params)
@@ -81,7 +80,7 @@ Function: constant_values::vec_set_literal_index (1 params)
   ownership_flows: {}
 
 Function: constant_values::vec_set_runtime_index (2 params)
-  writes: {Formal(0)[_]: Tracked}
+  writes: {Formal(0)[Env(Formal(1))]: Tracked}
   ownership_flows: {}
 
 Function: constant_values::vec_set_two_indices (1 params)

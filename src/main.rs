@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use move_core_types::account_address::AccountAddress;
 use move_model_2::{compiled_model::Model, model::ModelConfig};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use sui_bytecode_analysis::{BytecodeTestRunner, StubGenerator, corpus, object_metadata, entrypoints, dataflow::analyses::write_set};
+use std::time::Duration;
+use sui_bytecode_analysis::{
+    BytecodeTestRunner, StubGenerator, corpus, dataflow::analyses::write_set, entrypoints, graphql,
+    object_metadata,
+};
 
 #[derive(Parser)]
 #[command(name = "sui-bytecode-test")]
@@ -67,6 +72,42 @@ enum Commands {
         #[arg(long)]
         all_functions: bool,
     },
+
+    /// Find all on-chain versions of a package using Sui beta GraphQL
+    PackageVersions {
+        /// Package object ID (for example 0x...)
+        #[arg(long)]
+        package_id: String,
+
+        /// Target Sui network
+        #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
+        network: CliNetwork,
+
+        /// Number of records per GraphQL page
+        #[arg(long, default_value_t = 50)]
+        page_size: usize,
+
+        /// Maximum number of records to return (all if omitted)
+        #[arg(long)]
+        max_results: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliNetwork {
+    Mainnet,
+    Testnet,
+    Devnet,
+}
+
+impl From<CliNetwork> for graphql::SuiNetwork {
+    fn from(value: CliNetwork) -> Self {
+        match value {
+            CliNetwork::Mainnet => graphql::SuiNetwork::Mainnet,
+            CliNetwork::Testnet => graphql::SuiNetwork::Testnet,
+            CliNetwork::Devnet => graphql::SuiNetwork::Devnet,
+        }
+    }
 }
 
 /// Format a SignatureToken for display
@@ -88,13 +129,19 @@ fn format_signature_token(
         ST::Address => "address".to_string(),
         ST::Signer => "signer".to_string(),
         ST::Vector(inner) => {
-            format!("vector<{}>", format_signature_token(inner, module, current_module))
+            format!(
+                "vector<{}>",
+                format_signature_token(inner, module, current_module)
+            )
         }
         ST::Reference(ref_) => {
             format!("&{}", format_signature_token(ref_, module, current_module))
         }
         ST::MutableReference(ref_) => {
-            format!("&mut {}", format_signature_token(ref_, module, current_module))
+            format!(
+                "&mut {}",
+                format_signature_token(ref_, module, current_module)
+            )
         }
         ST::TypeParameter(idx) => format!("T{}", idx),
         ST::Datatype(datatype_idx) => {
@@ -172,7 +219,8 @@ fn format_type_for_display(
             if dt.type_arguments.is_empty() {
                 base
             } else {
-                let args_str = dt.type_arguments
+                let args_str = dt
+                    .type_arguments
                     .iter()
                     .map(|arg| format_type_for_display(arg, current_module))
                     .collect::<Vec<_>>()
@@ -203,7 +251,8 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
         for (obj_id, metadata) in &object_meta {
             let type_name = format!("{}::{}", obj_id.module_id.name, obj_id.type_name);
             println!("{}", type_name);
-            let ownerships: Vec<String> = metadata.ownership.iter().map(|o| o.to_string()).collect();
+            let ownerships: Vec<String> =
+                metadata.ownership.iter().map(|o| o.to_string()).collect();
             println!("  Ownership: {}", ownerships.join(", "));
             println!("  Singleton: {}", metadata.singleton);
             println!("  Dynamic fields: {}", metadata.dynamic_fields);
@@ -262,19 +311,24 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                 }
 
                 // Get function parameters from normalized module
-                let compiled_module = modules.iter().find(|m| {
-                    m.self_id().name().as_str() == module_name.as_str()
-                });
+                let compiled_module = modules
+                    .iter()
+                    .find(|m| m.self_id().name().as_str() == module_name.as_str());
 
                 let (param_types, num_params) = if let Some(mod_) = compiled_module {
-                    let params = mod_.function_defs()
+                    let params = mod_
+                        .function_defs()
                         .iter()
                         .find_map(|func_def| {
                             let handle = mod_.function_handle_at(func_def.function);
                             if mod_.identifier_at(handle.name).as_str() == func_name.as_str() {
                                 let sig = mod_.signature_at(handle.parameters);
-                                let types: Vec<String> = sig.0.iter()
-                                    .map(|token| format_signature_token(token, mod_, module_name.as_str()))
+                                let types: Vec<String> = sig
+                                    .0
+                                    .iter()
+                                    .map(|token| {
+                                        format_signature_token(token, mod_, module_name.as_str())
+                                    })
                                     .collect();
                                 Some((types, sig.0.len()))
                             } else {
@@ -290,13 +344,18 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                 let summary = write_set::analyze(func, num_params);
 
                 // Skip functions with no writes and no ownership flows (unless entrypoint or init)
-                if summary.writes.is_empty() && summary.ownership_flows.is_empty() && !is_entrypoint && !is_init {
+                if summary.writes.is_empty()
+                    && summary.ownership_flows.is_empty()
+                    && !is_entrypoint
+                    && !is_init
+                {
                     continue;
                 }
 
                 // Format function signature with actual types
                 let sig = if !param_types.is_empty() {
-                    let params = param_types.iter()
+                    let params = param_types
+                        .iter()
                         .enumerate()
                         .map(|(i, ty)| format!("p{}: {}", i, ty))
                         .collect::<Vec<_>>()
@@ -306,7 +365,11 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                     format!("{}::{}", module_name, func_name)
                 };
 
-                let status = if all_functions && !is_entrypoint && !is_init { " [not an entrypoint]" } else { "" };
+                let status = if all_functions && !is_entrypoint && !is_init {
+                    " [not an entrypoint]"
+                } else {
+                    ""
+                };
                 println!("{}{}", sig, status);
 
                 // Create a mapping function to replace Formal(N) with pN
@@ -361,7 +424,10 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                         // Determine origin note
                         let origin_note = if root.starts_with("Formal(") {
                             // Extract formal index for formal origins
-                            if let Some(idx_str) = root.strip_prefix("Formal(").and_then(|s| s.split(')').next()) {
+                            if let Some(idx_str) = root
+                                .strip_prefix("Formal(")
+                                .and_then(|s| s.split(')').next())
+                            {
                                 if let Ok(idx) = idx_str.parse::<usize>() {
                                     format!(" (from formal p{})", idx)
                                 } else {
@@ -393,6 +459,61 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                 }
             }
         }
+    }
+
+    Ok(())
+}
+
+fn run_package_versions(
+    package_id: String,
+    network: CliNetwork,
+    page_size: usize,
+    max_results: Option<usize>,
+) -> Result<()> {
+    if page_size == 0 {
+        anyhow::bail!("page-size must be greater than 0");
+    }
+
+    let canonical_package_id = AccountAddress::from_hex_literal(&package_id)
+        .map(|addr| format!("{addr:#x}"))
+        .map_err(|e| anyhow::anyhow!("invalid package ID '{}': {e}", package_id))?;
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    let versions = graphql::fetch_all_package_versions(
+        &client,
+        network.into(),
+        &canonical_package_id,
+        page_size,
+        max_results,
+    )?;
+
+    if versions.is_empty() {
+        println!("No package versions found for {canonical_package_id}");
+        return Ok(());
+    }
+
+    println!(
+        "Found {} package versions for {canonical_package_id}",
+        versions.len()
+    );
+    println!(
+        "{:<66} {:<10} {:<44} {}",
+        "package_id", "version", "digest", "previous_tx"
+    );
+    for row in versions {
+        println!(
+            "{:<66} {:<10} {:<44} {}",
+            row.address,
+            row.version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            row.digest.unwrap_or_else(|| "-".to_string()),
+            row.previous_transaction_digest
+                .unwrap_or_else(|| "-".to_string())
+        );
     }
 
     Ok(())
@@ -436,5 +557,11 @@ fn main() -> Result<()> {
             path,
             all_functions,
         } => run_summarize_package(path, all_functions),
+        Commands::PackageVersions {
+            package_id,
+            network,
+            page_size,
+            max_results,
+        } => run_package_versions(package_id, network, page_size, max_results),
     }
 }

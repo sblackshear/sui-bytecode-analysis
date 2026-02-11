@@ -226,7 +226,7 @@ impl Offset {
         match self {
             Self::Field(_) => true,
             Self::VectorIndex(v) | Self::DynamicField(v) | Self::DynamicObjectField(v) => {
-                v.is_constant()
+                !v.is_unknown()
             }
             Self::Wildcard => false,
         }
@@ -519,10 +519,7 @@ mod tests {
 
         let ap2 = AccessPath::new(
             Root::formal(0),
-            vec![
-                Offset::field(sym("items")),
-                Offset::vector_index_unknown(),
-            ],
+            vec![Offset::field(sym("items")), Offset::vector_index_unknown()],
         );
         assert!(!ap2.is_statically_known());
 

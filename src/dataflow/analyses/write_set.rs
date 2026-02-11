@@ -139,6 +139,9 @@ pub fn initial_state(num_params: usize) -> WriteSetState {
             i,
             SetDomain::singleton(AccessPath::new_root(Root::formal(i))),
         );
+        state
+            .local_values
+            .insert(i, Value::Env(AccessPath::new_root(Root::formal(i))));
     }
     state
 }
@@ -600,7 +603,12 @@ impl WriteSet {
                             None
                         };
 
-                        record_ownership_flow_with_type(&mut state.ownership_flows, spec.ownership, &aliases, ty);
+                        record_ownership_flow_with_type(
+                            &mut state.ownership_flows,
+                            spec.ownership,
+                            &aliases,
+                            ty,
+                        );
                     }
                 }
             }
@@ -1692,9 +1700,9 @@ mod tests {
     }
 
     #[test]
-    fn test_unknown_index_weak_update() {
-        // When the index is unknown (from a parameter), writes should use weak
-        // update (VectorIndex(Unknown)).
+    fn test_param_index_env_update() {
+        // When the index comes from a parameter, it should be tracked as
+        // Env(Formal(1)) — deterministic per call, enabling strong updates.
         let func = make_function(
             vec![(
                 0,
@@ -1707,7 +1715,7 @@ mod tests {
                             arg: 0,
                         },
                     },
-                    // r1 = Copy local 1  (the index, a parameter → Unknown)
+                    // r1 = Copy local 1  (the index, a parameter → Env(Formal(1)))
                     Instruction::AssignReg {
                         lhs: vec![make_reg(1)],
                         rhs: RValue::Local {
@@ -1738,13 +1746,17 @@ mod tests {
         );
         let summary = analyze(&func, 2);
 
-        // Should write Formal(0)[_] with unknown index.
-        let write_path = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
+        // Should write Formal(0)[Formal(1)] with Env-tracked index.
+        let env_val = Value::Env(AccessPath::new_root(Root::formal(1)));
+        let write_path = AccessPath::new(Root::formal(0), vec![Offset::vector_index(env_val)]);
         assert!(
             summary.writes.get_access_path(&write_path).is_some(),
-            "Expected write at Formal(0)[_], writes: {}",
+            "Expected write at Formal(0)[Env(Formal(1))], writes: {}",
             summary.writes
         );
+
+        // The path should be statically known (Env values are deterministic).
+        assert!(write_path.is_statically_known());
     }
 
     #[test]
@@ -1816,5 +1828,4 @@ mod tests {
             summary.writes
         );
     }
-
 }

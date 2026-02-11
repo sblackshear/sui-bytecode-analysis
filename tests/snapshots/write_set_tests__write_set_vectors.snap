@@ -3,19 +3,19 @@ source: tests/write_set_tests.rs
 expression: "format_module(&bytecode, &param_counts, \"vectors\")"
 ---
 Function: vectors::mutate_element_field (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
+  writes: {Formal(0)[Env(Formal(1))].x: Tracked}
   ownership_flows: {}
 
 Function: vectors::mutate_field_via_ref (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
+  writes: {Formal(0)[Env(Formal(1))].data.x: Tracked, Formal(0)[Env(Formal(1))].data.y: Tracked}
   ownership_flows: {}
 
 Function: vectors::mutate_multiple_fields (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
+  writes: {Formal(0)[Env(Formal(1))].count: Tracked, Formal(0)[Env(Formal(1))].data.x: Tracked, Formal(0)[Env(Formal(1))].data.y: Tracked}
   ownership_flows: {}
 
 Function: vectors::mutate_nested_field (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
+  writes: {Formal(0)[Env(Formal(1))].data.x: Tracked}
   ownership_flows: {}
 
 Function: vectors::pop (1 params)
@@ -31,7 +31,7 @@ Function: vectors::read_element (2 params)
   ownership_flows: {}
 
 Function: vectors::set_element (3 params)
-  writes: {Formal(0)[_]: Tracked}
+  writes: {Formal(0)[Env(Formal(1))]: Tracked}
   ownership_flows: {}
 
 Function: vectors::swap_elems (3 params)
