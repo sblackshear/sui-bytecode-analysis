@@ -28,6 +28,7 @@ use crate::access_path_trie::AccessPathTrie;
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
 use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
+use crate::value::Value;
 
 type Type = normalized::Type<Symbol>;
 
@@ -59,17 +60,21 @@ pub type AliasSet = SetDomain<AccessPath>;
 /// The abstract state for the write-set analysis.
 ///
 /// Tracks alias sets for locals and registers, accumulated writes, and
-/// ownership flows.
+/// ownership flows. Also tracks abstract values for constant propagation.
 #[derive(Clone, Debug)]
 pub struct WriteSetState {
     /// Alias set for each local variable.
     pub local_aliases: MapDomain<LocalId, AliasSet>,
     /// Alias set for each register.
     pub reg_aliases: MapDomain<RegId, AliasSet>,
+    /// Abstract value for each register (for constant propagation).
+    pub reg_values: MapDomain<RegId, Value>,
+    /// Abstract value for each local (for constant propagation).
+    pub local_values: MapDomain<LocalId, Value>,
     /// Access paths written so far.
     pub writes: AccessPathTrie<Tracked>,
-    /// Access paths flowing into each ownership category.
-    pub ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+    /// Access paths with their types flowing into each ownership category.
+    pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
 }
 
 impl Default for WriteSetState {
@@ -77,6 +82,8 @@ impl Default for WriteSetState {
         Self {
             local_aliases: MapDomain::default(),
             reg_aliases: MapDomain::default(),
+            reg_values: MapDomain::default(),
+            local_values: MapDomain::default(),
             writes: AccessPathTrie::new(),
             ownership_flows: BTreeMap::new(),
         }
@@ -87,6 +94,8 @@ impl PartialEq for WriteSetState {
     fn eq(&self, other: &Self) -> bool {
         self.local_aliases == other.local_aliases
             && self.reg_aliases == other.reg_aliases
+            && self.reg_values == other.reg_values
+            && self.local_values == other.local_values
             && self.writes == other.writes
             && self.ownership_flows == other.ownership_flows
     }
@@ -98,15 +107,17 @@ impl AbstractDomain for WriteSetState {
     fn join(&mut self, other: &Self) -> JoinResult {
         let mut changed = self.local_aliases.join(&other.local_aliases);
         changed = changed.combine(self.reg_aliases.join(&other.reg_aliases));
+        changed = changed.combine(self.reg_values.join(&other.reg_values));
+        changed = changed.combine(self.local_values.join(&other.local_values));
         changed = changed.combine(self.writes.join(&other.writes));
         // Join ownership flows pointwise.
-        for (ownership, other_trie) in &other.ownership_flows {
+        for (ownership, other_set) in &other.ownership_flows {
             match self.ownership_flows.get_mut(ownership) {
-                Some(my_trie) => {
-                    changed = changed.combine(my_trie.join(other_trie));
+                Some(my_set) => {
+                    changed = changed.combine(my_set.join(other_set));
                 }
                 None => {
-                    self.ownership_flows.insert(*ownership, other_trie.clone());
+                    self.ownership_flows.insert(*ownership, other_set.clone());
                     changed = JoinResult::Changed;
                 }
             }
@@ -146,6 +157,21 @@ fn resolve_trivial(state: &WriteSetState, t: &Trivial) -> AliasSet {
     }
 }
 
+/// Resolve a `Trivial` operand to its abstract value.
+///
+/// - `Trivial::Immediate(mv)` → `Value::from_move_value(mv)`
+/// - `Trivial::Register(r)` → look up `reg_values[r.name]`, defaulting to Unknown
+fn resolve_value(state: &WriteSetState, t: &Trivial) -> Value {
+    match t {
+        Trivial::Immediate(mv) => Value::from_move_value(mv),
+        Trivial::Register(r) => state
+            .reg_values
+            .get(&r.name)
+            .cloned()
+            .unwrap_or(Value::Unknown),
+    }
+}
+
 /// Check if a type is a mutable reference.
 fn is_mut_ref(ty: &Type) -> bool {
     matches!(ty, Type::Reference(true, _))
@@ -178,16 +204,46 @@ fn record_writes_with_offset(
     }
 }
 
-/// Record ownership flows for aliases.
-fn record_ownership_flow(
-    ownership_flows: &mut BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+/// Extract the object type from a normalized type.
+/// Returns a clone of the type if it's a Datatype, otherwise None.
+fn extract_object_type(ty: &Type, unwrap: bool) -> Option<Type> {
+    use move_binary_format::normalized::Type as NT;
+
+    let target_ty = if unwrap {
+        // For Receiving<T>, extract T
+        match ty {
+            NT::Datatype(dt) => {
+                if let Some(inner) = dt.type_arguments.first() {
+                    inner
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        ty
+    };
+
+    // Return the type if it's a Datatype
+    match target_ty {
+        NT::Datatype(_) => Some(target_ty.clone()),
+        _ => None,
+    }
+}
+
+/// Record ownership flows with type information.
+/// If no type is available, uses a sentinel U8 type as placeholder.
+fn record_ownership_flow_with_type(
+    ownership_flows: &mut BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
     ownership: Ownership,
     aliases: &AliasSet,
+    ty: Option<Type>,
 ) {
-    let trie = ownership_flows.entry(ownership).or_default();
+    let set = ownership_flows.entry(ownership).or_default();
     for ap in aliases.iter() {
-        let strong = ap.is_statically_known();
-        trie.update_access_path(ap.clone(), Tracked, strong);
+        let actual_ty = ty.clone().unwrap_or(Type::U8);
+        set.insert((ap.clone(), actual_ty));
     }
 }
 
@@ -224,35 +280,80 @@ impl TransferFunctions for WriteSet {
             // local_aliases[loc] = resolve(value)
             Instruction::StoreLoc { loc, value } => {
                 let aliases = resolve_trivial(state, value);
+                let val = resolve_value(state, value);
                 state.local_aliases.insert(*loc, aliases);
+                state.local_values.insert(*loc, val);
             }
 
             // ── AssignReg { lhs, rhs } ─────────────────────────────────
             Instruction::AssignReg { lhs, rhs } => {
                 match rhs {
                     // Load from local: reg_aliases[r] = local_aliases[loc]
+                    //
+                    // Move / Borrow: the value (or a reference to it)
+                    // still corresponds to the same formal, so aliases
+                    // propagate.
+                    //
+                    // Copy on a *reference* type: copying a ref yields
+                    // another ref to the same data — aliases propagate.
+                    //
+                    // Copy on a *by-value* type: Move performs a deep
+                    // copy.  The resulting value is independent of the
+                    // original, so we break aliasing (empty set).
                     RValue::Local {
-                        op: LocalOp::Move | LocalOp::Copy | LocalOp::Borrow(_),
+                        op: LocalOp::Move | LocalOp::Borrow(_),
                         arg,
                     } => {
                         let aliases = state.local_aliases.get(arg).cloned().unwrap_or_default();
+                        let val = state
+                            .local_values
+                            .get(arg)
+                            .cloned()
+                            .unwrap_or(Value::Unknown);
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, aliases);
+                            state.reg_values.insert(r.name, val);
+                        }
+                    }
+                    RValue::Local {
+                        op: LocalOp::Copy,
+                        arg,
+                    } => {
+                        let val = state
+                            .local_values
+                            .get(arg)
+                            .cloned()
+                            .unwrap_or(Value::Unknown);
+                        if let Some(r) = lhs.first() {
+                            if is_by_value(&r.ty) {
+                                // Deep copy — independent value, no aliasing.
+                                state.reg_aliases.insert(r.name, AliasSet::default());
+                            } else {
+                                // Reference copy — still points to the same data.
+                                let aliases =
+                                    state.local_aliases.get(arg).cloned().unwrap_or_default();
+                                state.reg_aliases.insert(r.name, aliases);
+                            }
+                            state.reg_values.insert(r.name, val);
                         }
                     }
 
                     // Trivial passthrough
                     RValue::Trivial(t) => {
                         let aliases = resolve_trivial(state, t);
+                        let val = resolve_value(state, t);
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, aliases);
+                            state.reg_values.insert(r.name, val);
                         }
                     }
 
-                    // Constant: fresh, no aliases
-                    RValue::Constant(_) => {
+                    // Constant: fresh, no aliases; track value
+                    RValue::Constant(c) => {
+                        let val = Value::from_normalized_constant(c);
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, AliasSet::default());
+                            state.reg_values.insert(r.name, val);
                         }
                     }
 
@@ -270,6 +371,7 @@ impl TransferFunctions for WriteSet {
                     RValue::Primitive { .. } => {
                         for r in lhs {
                             state.reg_aliases.insert(r.name, AliasSet::default());
+                            state.reg_values.insert(r.name, Value::Unknown);
                         }
                     }
                 }
@@ -278,6 +380,7 @@ impl TransferFunctions for WriteSet {
             // ── Drop ────────────────────────────────────────────────────
             Instruction::Drop(reg) => {
                 state.reg_aliases.remove(&reg.name);
+                state.reg_values.remove(&reg.name);
             }
 
             // Other instructions (Jump, JumpIf, Return, Abort, Nop,
@@ -311,15 +414,15 @@ impl WriteSet {
                             match ap.offsets().last() {
                                 // If path ends with wildcard, keep it as wildcard.
                                 Some(Offset::Wildcard) => ap.clone(),
-                                // If path ends with VectorIndex (vec[_]), replace with
-                                // wildcard (vec[_]/*) to indicate "some field within
-                                // some element" since we don't know which element.
-                                Some(Offset::VectorIndex) => {
+                                // If path ends with VectorIndex(Unknown), we don't
+                                // know which element → wildcard for the field.
+                                Some(Offset::VectorIndex(v)) if v.is_unknown() => {
                                     let mut ext = ap.clone();
                                     ext.add_offset(Offset::wildcard());
                                     ext
                                 }
-                                // Otherwise, add the specific field offset.
+                                // Otherwise (including VectorIndex with a constant),
+                                // add the specific field offset.
                                 _ => {
                                     let mut ext = ap.clone();
                                     ext.add_offset(Offset::field(field_name));
@@ -329,6 +432,7 @@ impl WriteSet {
                         })
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
@@ -340,11 +444,14 @@ impl WriteSet {
                 }
             }
 
-            // ── ReadRef: pass through aliases ───────────────────────
+            // ── ReadRef: deep copy, breaks aliasing ──────────────────
+            // In Move, `*ref` produces a deep copy of the referent.
+            // The resulting value is independent — mutations to the
+            // copy are NOT writes to the original.
             DataOp::ReadRef => {
-                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
-                    let aliases = resolve_trivial(state, base);
-                    state.reg_aliases.insert(r.name, aliases);
+                if let Some(r) = lhs.first() {
+                    state.reg_aliases.insert(r.name, AliasSet::default());
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
@@ -353,22 +460,29 @@ impl WriteSet {
                 if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
                     let aliases = resolve_trivial(state, base);
                     state.reg_aliases.insert(r.name, aliases);
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
-            // ── VecMutBorrow: reg = { ap + [_] | ap in resolve(vec) }
+            // ── VecMutBorrow: reg = { ap + [v] | ap in resolve(vec) }
             DataOp::VecMutBorrow(_) => {
                 if let (Some(r), Some(vec_arg)) = (lhs.first(), args.first()) {
                     let vec_aliases = resolve_trivial(state, vec_arg);
+                    let index_value = args
+                        .get(1)
+                        .map(|idx| resolve_value(state, idx))
+                        .unwrap_or(Value::Unknown);
+                    let offset = Offset::vector_index(index_value);
                     let extended: AliasSet = vec_aliases
                         .iter()
                         .map(|ap| {
                             let mut ext = ap.clone();
-                            ext.add_offset(Offset::vector_index());
+                            ext.add_offset(offset.clone());
                             ext
                         })
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
@@ -376,15 +490,21 @@ impl WriteSet {
             DataOp::VecImmBorrow(_) => {
                 if let (Some(r), Some(vec_arg)) = (lhs.first(), args.first()) {
                     let vec_aliases = resolve_trivial(state, vec_arg);
+                    let index_value = args
+                        .get(1)
+                        .map(|idx| resolve_value(state, idx))
+                        .unwrap_or(Value::Unknown);
+                    let offset = Offset::vector_index(index_value);
                     let extended: AliasSet = vec_aliases
                         .iter()
                         .map(|ap| {
                             let mut ext = ap.clone();
-                            ext.add_offset(Offset::vector_index());
+                            ext.add_offset(offset.clone());
                             ext
                         })
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
@@ -395,7 +515,7 @@ impl WriteSet {
                     record_writes_with_offset(
                         &mut state.writes,
                         &vec_aliases,
-                        Offset::vector_index(),
+                        Offset::vector_index_unknown(),
                     );
                 }
             }
@@ -408,9 +528,11 @@ impl WriteSet {
                         r.name,
                         SetDomain::singleton(AccessPath::new_root(pack_root)),
                     );
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
                 for r in lhs.iter().skip(1) {
                     state.reg_aliases.insert(r.name, AliasSet::default());
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
@@ -421,6 +543,7 @@ impl WriteSet {
             | DataOp::UnpackVariantMutRef(_) => {
                 for r in lhs {
                     state.reg_aliases.insert(r.name, AliasSet::default());
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
 
@@ -428,6 +551,7 @@ impl WriteSet {
             DataOp::VecPack(_) | DataOp::VecUnpack(_) | DataOp::VecLen(_) => {
                 for r in lhs {
                     state.reg_aliases.insert(r.name, AliasSet::default());
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
             }
         }
@@ -468,7 +592,15 @@ impl WriteSet {
                 if fn_name == spec.name {
                     if let Some(arg) = args.get(spec.arg_index) {
                         let aliases = resolve_trivial(state, arg);
-                        record_ownership_flow(&mut state.ownership_flows, spec.ownership, &aliases);
+
+                        // Extract type information from register
+                        let ty = if let Trivial::Register(reg) = arg {
+                            extract_object_type(&reg.ty, spec.unwrap)
+                        } else {
+                            None
+                        };
+
+                        record_ownership_flow_with_type(&mut state.ownership_flows, spec.ownership, &aliases, ty);
                     }
                 }
             }
@@ -480,6 +612,7 @@ impl WriteSet {
             state
                 .reg_aliases
                 .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+            state.reg_values.insert(r.name, Value::Unknown);
         }
     }
 
@@ -502,10 +635,23 @@ impl WriteSet {
             return false;
         }
 
-        let child_offset = match target.0.name.as_str() {
-            "dynamic_field" => Offset::dynamic_field(),
-            "dynamic_object_field" => Offset::dynamic_object_field(),
+        let is_dynamic_field = match target.0.name.as_str() {
+            "dynamic_field" => true,
+            "dynamic_object_field" => false,
             _ => return false,
+        };
+
+        // Resolve the key argument (arg 1) to get a constant value if possible.
+        let key_value = args
+            .get(1)
+            .map(|k| resolve_value(state, k))
+            .unwrap_or(Value::Unknown);
+        let key_is_unknown = key_value.is_unknown();
+
+        let child_offset = if is_dynamic_field {
+            Offset::dynamic_field(key_value)
+        } else {
+            Offset::dynamic_object_field(key_value)
         };
 
         let fn_name = target.1.as_str();
@@ -530,14 +676,17 @@ impl WriteSet {
                     state
                         .reg_aliases
                         .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                    state.reg_values.insert(r.name, Value::Unknown);
                 }
                 true
             }
 
             // borrow_mut(&mut UID, Name) -> &mut Value
             // internal_borrow_mut (dynamic_object_field only)
-            //   Return ref aliases parent/{_}/* or parent/{_obj}/*
-            //   (wildcard represents "some field within the child")
+            //   When key is unknown: aliases parent/{_}/* (wildcard prevents
+            //     false-precise field paths under an unknown child)
+            //   When key is constant: aliases parent/{k} (statically known,
+            //     enables strong updates and precise field tracking)
             "borrow_mut" | "internal_borrow_mut" => {
                 if let Some(uid_arg) = args.first() {
                     let uid_aliases = resolve_trivial(state, uid_arg);
@@ -545,12 +694,19 @@ impl WriteSet {
                         .iter()
                         .map(|ap| {
                             let mut path = ap.to_parent_dynamic_child(child_offset.clone());
-                            path.add_offset(Offset::wildcard());
+                            // Only add wildcard when key is unknown. With a
+                            // constant key the offset is statically known, so
+                            // field accesses through the ref produce precise
+                            // paths that support strong updates.
+                            if key_is_unknown {
+                                path.add_offset(Offset::wildcard());
+                            }
                             path
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
                         state.reg_aliases.insert(r.name, parent_dynamic);
+                        state.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -569,8 +725,8 @@ impl WriteSet {
 pub struct FunctionSummary {
     /// Access paths that the function may write.
     pub writes: AccessPathTrie<Tracked>,
-    /// Access paths flowing into each ownership function category.
-    pub ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+    /// Access paths with their types flowing into each ownership function category.
+    pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
 }
 
 impl fmt::Display for FunctionSummary {
@@ -580,8 +736,8 @@ impl fmt::Display for FunctionSummary {
             writeln!(f, "  ownership_flows: {{}}")?;
         } else {
             writeln!(f, "  ownership_flows:")?;
-            for (ownership, trie) in &self.ownership_flows {
-                writeln!(f, "    {}: {}", ownership, trie)?;
+            for (ownership, set) in &self.ownership_flows {
+                writeln!(f, "    {}: {:?}", ownership, set)?;
             }
         }
         Ok(())
@@ -653,7 +809,7 @@ pub fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
 
     // Extract summary: merge the post-states of all exit blocks.
     let mut writes = AccessPathTrie::new();
-    let mut ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>> = BTreeMap::new();
+    let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
 
     for (_label, block) in &func.basic_blocks {
         let is_exit = matches!(
@@ -670,13 +826,13 @@ pub fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
     // post-state of an exit block, or more simply, merge all post-states.
     for (_label, bs) in &state_map {
         writes.join(&bs.post.writes);
-        for (ownership, trie) in &bs.post.ownership_flows {
+        for (ownership, set) in &bs.post.ownership_flows {
             match ownership_flows.get_mut(ownership) {
-                Some(my_trie) => {
-                    my_trie.join(trie);
+                Some(my_set) => {
+                    my_set.join(set);
                 }
                 None => {
-                    ownership_flows.insert(*ownership, trie.clone());
+                    ownership_flows.insert(*ownership, set.clone());
                 }
             }
         }
@@ -1074,9 +1230,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let owned_trie = summary.ownership_flows.get(&Ownership::Owned).unwrap();
+        let owned_set = summary.ownership_flows.get(&Ownership::Owned).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(owned_trie.get_access_path(&formal0).is_some());
+        assert!(owned_set.iter().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -1106,9 +1262,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(shared_trie.get_access_path(&formal0).is_some());
+        assert!(shared_set.iter().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -1138,9 +1294,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let imm_trie = summary.ownership_flows.get(&Ownership::Immutable).unwrap();
+        let imm_set = summary.ownership_flows.get(&Ownership::Immutable).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(imm_trie.get_access_path(&formal0).is_some());
+        assert!(imm_set.iter().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -1196,9 +1352,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 0);
-        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let cr_path = AccessPath::new_root(Root::call_return(0, 0, 0));
-        assert!(shared_trie.get_access_path(&cr_path).is_some());
+        assert!(shared_set.iter().any(|(ap, _)| ap == &cr_path));
     }
 
     #[test]
@@ -1350,9 +1506,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 0);
-        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let pack_path = AccessPath::new_root(Root::pack(0, 0));
-        assert!(shared_trie.get_access_path(&pack_path).is_some());
+        assert!(shared_set.iter().any(|(ap, _)| ap == &pack_path));
     }
 
     #[test]
@@ -1383,7 +1539,7 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let write_path = AccessPath::new(Root::formal(0), vec![Offset::vector_index()]);
+        let write_path = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
         assert!(summary.writes.get_access_path(&write_path).is_some());
     }
 
@@ -1394,4 +1550,271 @@ mod tests {
         assert!(summary.writes.is_empty());
         assert!(summary.ownership_flows.is_empty());
     }
+
+    // ─── Value-tracking tests ─────────────────────────────────────────
+
+    fn make_u64_constant(val: u64) -> Rc<normalized::Constant<Symbol>> {
+        Rc::new(normalized::Constant {
+            type_: Type::U64,
+            data: bcs::to_bytes(&val).unwrap(),
+        })
+    }
+
+    #[test]
+    fn test_constant_vector_index_strong_update() {
+        // fun test(v: &mut vector<u64>) {
+        //   r0 = Copy local 0          // r0 aliases Formal(0)
+        //   r1 = Constant(2u64)        // r1 = Num(2)
+        //   r2 = VecMutBorrow(r0, r1)  // r2 aliases Formal(0)[2]
+        //   WriteRef(r2, ...)          // WRITE Formal(0)[2]
+        //   Return
+        // }
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Copy local 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // r1 = Constant(2u64)
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Constant(make_u64_constant(2)),
+                    },
+                    // r2 = VecMutBorrow(r0, r1)
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(2)],
+                        rhs: RValue::Data {
+                            op: DataOp::VecMutBorrow(Rc::new(Type::U64)),
+                            args: vec![trivial_mut_ref_reg(0), trivial_reg(1)],
+                        },
+                    },
+                    // WriteRef(r2, ...)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::WriteRef,
+                            args: vec![trivial_mut_ref_reg(2), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+
+        // Should write Formal(0)[2] with constant index.
+        use crate::value::Constant as C;
+        let write_path = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(C::Num(2)))],
+        );
+        assert!(
+            summary.writes.get_access_path(&write_path).is_some(),
+            "Expected write at Formal(0)[2], writes: {}",
+            summary.writes
+        );
+
+        // Verify it is statically known (enables strong updates).
+        assert!(write_path.is_statically_known());
+    }
+
+    #[test]
+    fn test_constant_dynamic_field_key() {
+        // fun test(uid: &mut UID) {
+        //   r0 = Copy local 0            // r0 aliases Formal(0)
+        //   r1 = Constant(5u64)           // r1 = Num(5)
+        //   r2 = Trivial(imm)             // value arg
+        //   Call dynamic_field::add(r0, r1, r2)
+        //   Return
+        // }
+        let df_module = normalized::ModuleId {
+            address: sui_addr(),
+            name: sym("dynamic_field"),
+        };
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Copy local 0
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // r1 = Constant(5u64)
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Constant(make_u64_constant(5)),
+                    },
+                    // r2 = value
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(2)],
+                        rhs: RValue::Trivial(trivial_imm()),
+                    },
+                    // dynamic_field::add(r0, r1, r2)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Call {
+                            target: (df_module, sym("add")),
+                            args: vec![trivial_mut_ref_reg(0), trivial_reg(1), trivial_reg(2)],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+
+        use crate::value::Constant as C;
+        // Should write parent/{5} (dynamic field with constant key 5).
+        // The uid aliases Formal(0), and the dynamic field handler strips the
+        // last offset (there is none) and adds the dynamic field child, so
+        // the path is Formal(0)/{5}.
+        let write_path = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_field(Value::Constant(C::Num(5)))],
+        );
+        assert!(
+            summary.writes.get_access_path(&write_path).is_some(),
+            "Expected write at Formal(0)/{{5}}, writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_unknown_index_weak_update() {
+        // When the index is unknown (from a parameter), writes should use weak
+        // update (VectorIndex(Unknown)).
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    // r0 = Copy local 0  (the vector)
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    // r1 = Copy local 1  (the index, a parameter → Unknown)
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 1,
+                        },
+                    },
+                    // r2 = VecMutBorrow(r0, r1)
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(2)],
+                        rhs: RValue::Data {
+                            op: DataOp::VecMutBorrow(Rc::new(Type::U64)),
+                            args: vec![trivial_mut_ref_reg(0), trivial_reg(1)],
+                        },
+                    },
+                    // WriteRef(r2, ...)
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::WriteRef,
+                            args: vec![trivial_mut_ref_reg(2), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 2);
+
+        // Should write Formal(0)[_] with unknown index.
+        let write_path = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
+        assert!(
+            summary.writes.get_access_path(&write_path).is_some(),
+            "Expected write at Formal(0)[_], writes: {}",
+            summary.writes
+        );
+    }
+
+    #[test]
+    fn test_value_propagation_through_store_load() {
+        // fun test(v: &mut vector<u64>) {
+        //   r0 = Copy local 0
+        //   r1 = Constant(3u64)
+        //   StoreLoc 1, r1           // local 1 = 3
+        //   r2 = Copy local 1        // r2 = 3 (propagated)
+        //   r3 = VecMutBorrow(r0, r2)
+        //   WriteRef(r3, ...)
+        //   Return
+        // }
+        let func = make_function(
+            vec![(
+                0,
+                vec![
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(0)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 0,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(1)],
+                        rhs: RValue::Constant(make_u64_constant(3)),
+                    },
+                    Instruction::StoreLoc {
+                        loc: 1,
+                        value: trivial_reg(1),
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_reg(2)],
+                        rhs: RValue::Local {
+                            op: LocalOp::Copy,
+                            arg: 1,
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![make_mut_ref_reg(3)],
+                        rhs: RValue::Data {
+                            op: DataOp::VecMutBorrow(Rc::new(Type::U64)),
+                            args: vec![trivial_mut_ref_reg(0), trivial_reg(2)],
+                        },
+                    },
+                    Instruction::AssignReg {
+                        lhs: vec![],
+                        rhs: RValue::Data {
+                            op: DataOp::WriteRef,
+                            args: vec![trivial_mut_ref_reg(3), trivial_imm()],
+                        },
+                    },
+                    Instruction::Return(vec![]),
+                ],
+            )],
+            0,
+        );
+        let summary = analyze(&func, 1);
+
+        use crate::value::Constant as C;
+        let write_path = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(C::Num(3)))],
+        );
+        assert!(
+            summary.writes.get_access_path(&write_path).is_some(),
+            "Expected write at Formal(0)[3], writes: {}",
+            summary.writes
+        );
+    }
+
 }

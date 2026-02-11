@@ -11,7 +11,7 @@
 
 use anyhow::{Context, Result};
 use std::{fs, path::Path, path::PathBuf};
-use sui_bytecode_test::{BytecodeTestRunner, StubGenerator};
+use sui_bytecode_analysis::{BytecodeTestRunner, StubGenerator};
 use sui_move_build::BuildConfig;
 use tempfile::TempDir;
 

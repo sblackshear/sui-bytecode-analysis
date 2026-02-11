@@ -11,7 +11,7 @@
 //! Adapted from the upstream Move access-path trie, simplified for Sui
 //! (no global storage, no footprint substitution).
 
-use crate::access_path::{AccessPath, Offset, Root};
+use crate::access_path::{AccessPath, Offset, OffsetKind, Root};
 use crate::dataflow::domains::{AbstractDomain, JoinResult};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -134,6 +134,44 @@ impl<T: AbstractDomain + Clone> AbstractDomain for TrieNode<T> {
                     self.children.insert(offset.clone(), other_child.clone());
                     changed = JoinResult::Changed;
                 }
+            }
+        }
+        // Widening pass: collapse same-kind value-carrying offsets into one
+        // with Value::Unknown. This ensures convergence when loops write to
+        // different constant indices.
+        for kind in [
+            OffsetKind::VectorIndex,
+            OffsetKind::DynamicField,
+            OffsetKind::DynamicObjectField,
+        ] {
+            let keys_of_kind: Vec<Offset> = self
+                .children
+                .keys()
+                .filter(|k| k.kind() == kind)
+                .cloned()
+                .collect();
+            if keys_of_kind.len() > 1 {
+                // Merge all children of this kind into one with Unknown value.
+                let unknown_key = keys_of_kind[0]
+                    .with_unknown_value()
+                    .expect("value-carrying offset");
+                let mut merged = TrieNode::new_empty();
+                for key in &keys_of_kind {
+                    if let Some(child) = self.children.remove(key) {
+                        merged.join(&child);
+                    }
+                }
+                // Merge with any existing Unknown-keyed child (if one of the
+                // collapsed children already was Unknown).
+                match self.children.get_mut(&unknown_key) {
+                    Some(existing) => {
+                        existing.join(&merged);
+                    }
+                    None => {
+                        self.children.insert(unknown_key, merged);
+                    }
+                }
+                changed = JoinResult::Changed;
             }
         }
         changed
@@ -553,7 +591,7 @@ mod tests {
         assert!(node.keys_statically_known());
 
         trie.update_access_path(
-            AccessPath::new(Root::formal(0), vec![Offset::vector_index()]),
+            AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]),
             Val(2),
             true,
         );
@@ -671,10 +709,116 @@ mod tests {
         // VectorIndex offsets should typically use weak updates since they
         // don't uniquely identify a cell.
         let mut trie = AccessPathTrie::new();
-        let ap = AccessPath::new(Root::formal(0), vec![Offset::vector_index()]);
+        let ap = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
         trie.update_access_path(ap.clone(), Val(1), false);
         trie.update_access_path(ap.clone(), Val(5), false);
         // Weak update joins: max(1, 5) = 5
         assert_eq!(trie.get_access_path(&ap), Some(&Val(5)));
+    }
+
+    #[test]
+    fn test_widening_collapses_different_vector_indices() {
+        use crate::value::{Constant, Value};
+
+        // Two tries with different constant vector indices should widen to
+        // a single VectorIndex(Unknown) child after join.
+        let mut trie1 = AccessPathTrie::new();
+        let ap0 = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(Constant::Num(0)))],
+        );
+        trie1.update_access_path(ap0, Val(1), true);
+
+        let mut trie2 = AccessPathTrie::new();
+        let ap1 = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(Constant::Num(1)))],
+        );
+        trie2.update_access_path(ap1, Val(2), true);
+
+        let result = trie1.join(&trie2);
+        assert_eq!(result, JoinResult::Changed);
+
+        // Should have been widened to VectorIndex(Unknown).
+        let widened = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
+        assert!(trie1.get_access_path(&widened).is_some());
+
+        // The original constant-keyed children should be gone.
+        let node = trie1.roots().get(&Root::formal(0)).unwrap();
+        assert_eq!(node.children().len(), 1);
+    }
+
+    #[test]
+    fn test_widening_does_not_collapse_single_constant() {
+        use crate::value::{Constant, Value};
+
+        // A single constant vector index should NOT be widened.
+        let mut trie1 = AccessPathTrie::new();
+        let ap = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(Constant::Num(2)))],
+        );
+        trie1.update_access_path(ap.clone(), Val(10), true);
+
+        let trie2 = AccessPathTrie::new();
+        trie1.join(&trie2);
+
+        // Should still be accessible at the constant index.
+        assert_eq!(trie1.get_access_path(&ap), Some(&Val(10)));
+    }
+
+    #[test]
+    fn test_widening_dynamic_field() {
+        use crate::value::{Constant, Value};
+
+        let mut trie1 = AccessPathTrie::new();
+        let ap_a = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_field(Value::Constant(Constant::Num(5)))],
+        );
+        trie1.update_access_path(ap_a, Val(1), true);
+
+        let mut trie2 = AccessPathTrie::new();
+        let ap_b = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_field(Value::Constant(Constant::Num(10)))],
+        );
+        trie2.update_access_path(ap_b, Val(2), true);
+
+        trie1.join(&trie2);
+
+        let widened = AccessPath::new(Root::formal(0), vec![Offset::dynamic_field_unknown()]);
+        assert!(trie1.get_access_path(&widened).is_some());
+    }
+
+    #[test]
+    fn test_widening_preserves_field_children() {
+        use crate::value::{Constant, Value};
+
+        // Field children should not be affected by widening.
+        let mut trie1 = AccessPathTrie::new();
+        let field_ap = AccessPath::new(Root::formal(0), vec![Offset::field(sym("x"))]);
+        let vec_ap = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(Constant::Num(0)))],
+        );
+        trie1.update_access_path(field_ap.clone(), Val(1), true);
+        trie1.update_access_path(vec_ap, Val(2), true);
+
+        let mut trie2 = AccessPathTrie::new();
+        let vec_ap2 = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index(Value::Constant(Constant::Num(1)))],
+        );
+        trie2.update_access_path(vec_ap2, Val(3), true);
+
+        trie1.join(&trie2);
+
+        // Field child should still be present and unchanged.
+        assert_eq!(trie1.get_access_path(&field_ap), Some(&Val(1)));
+
+        // Vector indices should be widened.
+        let widened = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
+        assert!(trie1.get_access_path(&widened).is_some());
     }
 }
