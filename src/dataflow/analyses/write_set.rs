@@ -73,8 +73,8 @@ pub struct WriteSetState {
     pub local_values: MapDomain<LocalId, Value>,
     /// Access paths written so far.
     pub writes: AccessPathTrie<Tracked>,
-    /// Access paths flowing into each ownership category.
-    pub ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+    /// Access paths with their types flowing into each ownership category.
+    pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
 }
 
 impl Default for WriteSetState {
@@ -111,13 +111,13 @@ impl AbstractDomain for WriteSetState {
         changed = changed.combine(self.local_values.join(&other.local_values));
         changed = changed.combine(self.writes.join(&other.writes));
         // Join ownership flows pointwise.
-        for (ownership, other_trie) in &other.ownership_flows {
+        for (ownership, other_set) in &other.ownership_flows {
             match self.ownership_flows.get_mut(ownership) {
-                Some(my_trie) => {
-                    changed = changed.combine(my_trie.join(other_trie));
+                Some(my_set) => {
+                    changed = changed.combine(my_set.join(other_set));
                 }
                 None => {
-                    self.ownership_flows.insert(*ownership, other_trie.clone());
+                    self.ownership_flows.insert(*ownership, other_set.clone());
                     changed = JoinResult::Changed;
                 }
             }
@@ -204,16 +204,46 @@ fn record_writes_with_offset(
     }
 }
 
-/// Record ownership flows for aliases.
-fn record_ownership_flow(
-    ownership_flows: &mut BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+/// Extract the object type from a normalized type.
+/// Returns a clone of the type if it's a Datatype, otherwise None.
+fn extract_object_type(ty: &Type, unwrap: bool) -> Option<Type> {
+    use move_binary_format::normalized::Type as NT;
+
+    let target_ty = if unwrap {
+        // For Receiving<T>, extract T
+        match ty {
+            NT::Datatype(dt) => {
+                if let Some(inner) = dt.type_arguments.first() {
+                    inner
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        ty
+    };
+
+    // Return the type if it's a Datatype
+    match target_ty {
+        NT::Datatype(_) => Some(target_ty.clone()),
+        _ => None,
+    }
+}
+
+/// Record ownership flows with type information.
+/// If no type is available, uses a sentinel U8 type as placeholder.
+fn record_ownership_flow_with_type(
+    ownership_flows: &mut BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
     ownership: Ownership,
     aliases: &AliasSet,
+    ty: Option<Type>,
 ) {
-    let trie = ownership_flows.entry(ownership).or_default();
+    let set = ownership_flows.entry(ownership).or_default();
     for ap in aliases.iter() {
-        let strong = ap.is_statically_known();
-        trie.update_access_path(ap.clone(), Tracked, strong);
+        let actual_ty = ty.clone().unwrap_or(Type::U8);
+        set.insert((ap.clone(), actual_ty));
     }
 }
 
@@ -562,7 +592,15 @@ impl WriteSet {
                 if fn_name == spec.name {
                     if let Some(arg) = args.get(spec.arg_index) {
                         let aliases = resolve_trivial(state, arg);
-                        record_ownership_flow(&mut state.ownership_flows, spec.ownership, &aliases);
+
+                        // Extract type information from register
+                        let ty = if let Trivial::Register(reg) = arg {
+                            extract_object_type(&reg.ty, spec.unwrap)
+                        } else {
+                            None
+                        };
+
+                        record_ownership_flow_with_type(&mut state.ownership_flows, spec.ownership, &aliases, ty);
                     }
                 }
             }
@@ -687,8 +725,8 @@ impl WriteSet {
 pub struct FunctionSummary {
     /// Access paths that the function may write.
     pub writes: AccessPathTrie<Tracked>,
-    /// Access paths flowing into each ownership function category.
-    pub ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>>,
+    /// Access paths with their types flowing into each ownership function category.
+    pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
 }
 
 impl fmt::Display for FunctionSummary {
@@ -698,8 +736,8 @@ impl fmt::Display for FunctionSummary {
             writeln!(f, "  ownership_flows: {{}}")?;
         } else {
             writeln!(f, "  ownership_flows:")?;
-            for (ownership, trie) in &self.ownership_flows {
-                writeln!(f, "    {}: {}", ownership, trie)?;
+            for (ownership, set) in &self.ownership_flows {
+                writeln!(f, "    {}: {:?}", ownership, set)?;
             }
         }
         Ok(())
@@ -771,7 +809,7 @@ pub fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
 
     // Extract summary: merge the post-states of all exit blocks.
     let mut writes = AccessPathTrie::new();
-    let mut ownership_flows: BTreeMap<Ownership, AccessPathTrie<Tracked>> = BTreeMap::new();
+    let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
 
     for (_label, block) in &func.basic_blocks {
         let is_exit = matches!(
@@ -788,13 +826,13 @@ pub fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
     // post-state of an exit block, or more simply, merge all post-states.
     for (_label, bs) in &state_map {
         writes.join(&bs.post.writes);
-        for (ownership, trie) in &bs.post.ownership_flows {
+        for (ownership, set) in &bs.post.ownership_flows {
             match ownership_flows.get_mut(ownership) {
-                Some(my_trie) => {
-                    my_trie.join(trie);
+                Some(my_set) => {
+                    my_set.join(set);
                 }
                 None => {
-                    ownership_flows.insert(*ownership, trie.clone());
+                    ownership_flows.insert(*ownership, set.clone());
                 }
             }
         }
@@ -1192,9 +1230,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let owned_trie = summary.ownership_flows.get(&Ownership::Owned).unwrap();
+        let owned_set = summary.ownership_flows.get(&Ownership::Owned).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(owned_trie.get_access_path(&formal0).is_some());
+        assert!(owned_set.iter().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -1224,9 +1262,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(shared_trie.get_access_path(&formal0).is_some());
+        assert!(shared_set.iter().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -1256,9 +1294,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 1);
-        let imm_trie = summary.ownership_flows.get(&Ownership::Immutable).unwrap();
+        let imm_set = summary.ownership_flows.get(&Ownership::Immutable).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(imm_trie.get_access_path(&formal0).is_some());
+        assert!(imm_set.iter().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -1314,9 +1352,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 0);
-        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let cr_path = AccessPath::new_root(Root::call_return(0, 0, 0));
-        assert!(shared_trie.get_access_path(&cr_path).is_some());
+        assert!(shared_set.iter().any(|(ap, _)| ap == &cr_path));
     }
 
     #[test]
@@ -1468,9 +1506,9 @@ mod tests {
             0,
         );
         let summary = analyze(&func, 0);
-        let shared_trie = summary.ownership_flows.get(&Ownership::Shared).unwrap();
+        let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let pack_path = AccessPath::new_root(Root::pack(0, 0));
-        assert!(shared_trie.get_access_path(&pack_path).is_some());
+        assert!(shared_set.iter().any(|(ap, _)| ap == &pack_path));
     }
 
     #[test]

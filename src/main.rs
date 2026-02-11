@@ -135,6 +135,55 @@ fn format_signature_token(
     }
 }
 
+/// Format a normalized::Type for display.
+/// Strips module prefix if from current module, handles generics and primitives.
+fn format_type_for_display(
+    ty: &move_binary_format::normalized::Type<move_symbol_pool::Symbol>,
+    current_module: &str,
+) -> String {
+    use move_binary_format::normalized::Type as NT;
+
+    match ty {
+        NT::Bool => "bool".to_string(),
+        NT::U8 => "u8".to_string(),
+        NT::U16 => "u16".to_string(),
+        NT::U32 => "u32".to_string(),
+        NT::U64 => "u64".to_string(),
+        NT::U128 => "u128".to_string(),
+        NT::U256 => "u256".to_string(),
+        NT::Address => "address".to_string(),
+        NT::Signer => "signer".to_string(),
+        NT::Vector(inner) => {
+            format!("vector<{}>", format_type_for_display(inner, current_module))
+        }
+        NT::Reference(_, inner) => {
+            format!("&{}", format_type_for_display(inner, current_module))
+        }
+        NT::Datatype(dt) => {
+            let module_name = dt.module.name.as_str();
+            let type_name = dt.name.as_str();
+
+            let base = if module_name == current_module {
+                type_name.to_string()
+            } else {
+                format!("{}::{}", module_name, type_name)
+            };
+
+            if dt.type_arguments.is_empty() {
+                base
+            } else {
+                let args_str = dt.type_arguments
+                    .iter()
+                    .map(|arg| format_type_for_display(arg, current_module))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}<{}>", base, args_str)
+            }
+        }
+        NT::TypeParameter(idx) => format!("T{}", idx),
+    }
+}
+
 /// Run the SummarizePackage command.
 fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
@@ -290,13 +339,13 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                     }
                 }
 
-                for (ownership, trie) in &summary.ownership_flows {
-                    if trie.is_empty() {
+                for (ownership, set) in &summary.ownership_flows {
+                    if set.is_empty() {
                         continue;
                     }
 
                     println!("  {}:", ownership);
-                    for (path, _) in trie.iter_paths() {
+                    for (path, ty) in set.iter() {
                         let path_str = format!("{}", path);
 
                         // Extract root and remainder
@@ -306,37 +355,27 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                             (path_str.as_str(), "")
                         };
 
-                        // Determine display type and origin note
-                        let (type_display, origin_note) = if root.starts_with("Formal(") {
-                            // Extract formal index
+                        // Format the type for display
+                        let type_display = format_type_for_display(ty, module_name.as_str());
+
+                        // Determine origin note
+                        let origin_note = if root.starts_with("Formal(") {
+                            // Extract formal index for formal origins
                             if let Some(idx_str) = root.strip_prefix("Formal(").and_then(|s| s.split(')').next()) {
                                 if let Ok(idx) = idx_str.parse::<usize>() {
-                                    let type_str = if idx < param_types.len() {
-                                        // Remove reference prefixes for cleaner display
-                                        let ty = &param_types[idx];
-                                        if ty.starts_with("&mut ") {
-                                            ty[5..].to_string()
-                                        } else if ty.starts_with("&") {
-                                            ty[1..].to_string()
-                                        } else {
-                                            ty.clone()
-                                        }
-                                    } else {
-                                        format!("p{}", idx)
-                                    };
-                                    (type_str, format!(" (from formal p{})", idx))
+                                    format!(" (from formal p{})", idx)
                                 } else {
-                                    (root.to_string(), String::new())
+                                    String::new()
                                 }
                             } else {
-                                (root.to_string(), String::new())
+                                String::new()
                             }
                         } else if root.starts_with("Pack") {
-                            (root.to_string(), " (created)".to_string())
+                            " (created)".to_string()
                         } else if root.starts_with("CallReturn") {
-                            (root.to_string(), " (returned)".to_string())
+                            " (returned)".to_string()
                         } else {
-                            (root.to_string(), String::new())
+                            String::new()
                         };
 
                         // Format the remainder

@@ -1,33 +1,34 @@
 ---
 source: tests/write_set_tests.rs
+assertion_line: 251
 expression: "format_module(&bytecode, &param_counts, \"ownership\")"
 ---
 Function: ownership::create_and_share (1 params)
   writes: {Formal(0): Tracked, Pack{B0,3}: Tracked}
   ownership_flows:
-    Shared: {Pack{B0,3}: Tracked}
+    Shared: {(AccessPath { root: Pack { label: 0, instr_idx: 3 }, offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
 
 Function: ownership::do_freeze (1 params)
   writes: {Formal(0): Tracked}
   ownership_flows:
-    Immutable: {Formal(0): Tracked}
+    Immutable: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
 
 Function: ownership::do_public_transfer (2 params)
   writes: {Formal(0): Tracked, Formal(1): Tracked}
   ownership_flows:
-    Owned: {Formal(0): Tracked}
+    Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
 
 Function: ownership::do_share (1 params)
   writes: {Formal(0): Tracked}
   ownership_flows:
-    Shared: {Formal(0): Tracked}
+    Shared: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
 
 Function: ownership::do_transfer (2 params)
   writes: {Formal(0): Tracked, Formal(1): Tracked}
   ownership_flows:
-    Owned: {Formal(0): Tracked}
+    Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
 
 Function: ownership::pack_and_wrap_share (1 params)
   writes: {Formal(0): Tracked, Pack{B0,8}: Tracked}
   ownership_flows:
-    Shared: {Pack{B0,8}: Tracked}
+    Shared: {(AccessPath { root: Pack { label: 0, instr_idx: 8 }, offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "Wrapper", type_arguments: [] }))}

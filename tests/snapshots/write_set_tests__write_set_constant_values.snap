@@ -6,7 +6,7 @@ expression: "format_module(&bytecode, &param_counts, \"constant_values\")"
 Function: constant_values::copy_to_transferred_object (2 params)
   writes: {Formal(0): Tracked, CallReturn{B0,9,0}: Tracked}
   ownership_flows:
-    Owned: {Formal(0): Tracked}
+    Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "constant_values" }, name: "Child", type_arguments: [] }))}
 
 Function: constant_values::df_add_bool_key (1 params)
   writes: {Formal(0)/{true}: Tracked}
