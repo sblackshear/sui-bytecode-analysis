@@ -20,6 +20,7 @@ pub mod bytecode_merger;
 pub mod call_graph;
 pub mod corpus;
 pub mod dataflow;
+pub mod display;
 pub mod entrypoints;
 pub mod graphql;
 pub mod object_metadata;

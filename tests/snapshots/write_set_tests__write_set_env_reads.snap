@@ -1,0 +1,37 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+env_reads::env_join_to_unknown(p0: &mut vector<u64>, p1: u64, p2: u64, p3: bool)
+  writes:
+    p0[_]
+
+env_reads::env_reused_two_sites(p0: &mut vector<u64>, p1: &mut vector<u64>, p2: u64)
+  writes:
+    p0[Env(p2)]
+    p1[Env(p2)]
+
+env_reads::env_then_reassign(p0: &mut vector<u64>, p1: u64)
+  writes:
+    p0[0]
+    p0[Env(p1)]
+
+env_reads::env_through_local_df(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}
+
+env_reads::env_through_local_vec(p0: &mut vector<u64>, p1: u64)
+  writes:
+    p0[Env(p1)]
+
+env_reads::field_read_not_env(p0: &mut vector<u64>, p1: &Container)
+  writes:
+    p0[_]
+
+env_reads::formal_as_df_key(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}
+
+env_reads::formal_as_vec_index(p0: &mut vector<u64>, p1: u64)
+  writes:
+    p0[Env(p1)]

@@ -1,13 +1,13 @@
 ---
 source: tests/write_set_tests.rs
-expression: "format_module(&bytecode, &param_counts, \"options\")"
+expression: output
 ---
-Function: options::destroy_some_then_transfer (2 params)
-  writes: {}
-  ownership_flows:
-    Owned: {(AccessPath { root: Formal(0), offsets: [Field("inner"), VectorIndex(Constant(Num(0)))] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "options" }, name: "InnerObj", type_arguments: [] }))}
+options::destroy_some_then_transfer(p0: MyObj, p1: address)
+  Owned:
+    InnerObj (from p0.inner[0])
 
-Function: options::extract_then_transfer (2 params)
-  writes: {Formal(0).inner[0]: Tracked}
-  ownership_flows:
-    Owned: {(AccessPath { root: Formal(0), offsets: [Field("inner"), VectorIndex(Constant(Num(0)))] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "options" }, name: "InnerObj", type_arguments: [] }))}
+options::extract_then_transfer(p0: &mut MyObj, p1: address)
+  writes:
+    p0.inner[0]
+  Owned:
+    InnerObj (from p0.inner[0])

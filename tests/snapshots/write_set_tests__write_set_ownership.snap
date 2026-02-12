@@ -1,33 +1,31 @@
 ---
 source: tests/write_set_tests.rs
-expression: "format_module(&bytecode, &param_counts, \"ownership\")"
+expression: output
 ---
-Function: ownership::create_and_share (1 params)
-  writes: {Formal(0): Tracked}
-  ownership_flows:
-    Shared: {(AccessPath { root: Pack { label: 0, instr_idx: 3 }, offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
+ownership::create_and_share(p0: &mut tx_context::TxContext)
+  writes:
+    p0
+  Shared:
+    MyObj (created)
 
-Function: ownership::do_freeze (1 params)
-  writes: {}
-  ownership_flows:
-    Immutable: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
+ownership::do_freeze(p0: MyObj)
+  Immutable:
+    MyObj (from p0)
 
-Function: ownership::do_public_transfer (2 params)
-  writes: {}
-  ownership_flows:
-    Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
+ownership::do_public_transfer(p0: MyObj, p1: address)
+  Owned:
+    MyObj (from p0)
 
-Function: ownership::do_share (1 params)
-  writes: {}
-  ownership_flows:
-    Shared: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
+ownership::do_share(p0: MyObj)
+  Shared:
+    MyObj (from p0)
 
-Function: ownership::do_transfer (2 params)
-  writes: {}
-  ownership_flows:
-    Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "MyObj", type_arguments: [] }))}
+ownership::do_transfer(p0: MyObj, p1: address)
+  Owned:
+    MyObj (from p0)
 
-Function: ownership::pack_and_wrap_share (1 params)
-  writes: {Formal(0): Tracked}
-  ownership_flows:
-    Shared: {(AccessPath { root: Pack { label: 0, instr_idx: 8 }, offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "ownership" }, name: "Wrapper", type_arguments: [] }))}
+ownership::pack_and_wrap_share(p0: &mut tx_context::TxContext)
+  writes:
+    p0
+  Shared:
+    Wrapper (created)
