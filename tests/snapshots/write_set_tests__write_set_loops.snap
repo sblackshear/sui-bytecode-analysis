@@ -1,11 +1,11 @@
 ---
 source: tests/write_set_tests.rs
-expression: "format_module(&bytecode, &param_counts, \"loops\")"
+expression: output
 ---
-Function: loops::fill_vector (2 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+loops::fill_vector(p0: &mut vector<u64>, p1: u64)
+  writes:
+    p0[_]
 
-Function: loops::increment_n_times (2 params)
-  writes: {Formal(0).value: Tracked}
-  ownership_flows: {}
+loops::increment_n_times(p0: &mut Counter, p1: u64)
+  writes:
+    p0.value

@@ -1,24 +1,13 @@
 ---
 source: tests/write_set_tests.rs
-assertion_line: 330
-expression: "format_module(&bytecode, &param_counts, \"read_ref\")"
+expression: output
 ---
-Function: read_ref::consume_pair (1 params)
-  writes: {}
-  ownership_flows: {}
+read_ref::consume_pair(p0: Pair)
 
-Function: read_ref::copy_field_then_consume (1 params)
-  writes: {}
-  ownership_flows: {}
+read_ref::copy_field_then_consume(p0: &Pair)
 
-Function: read_ref::copy_then_mutate (1 params)
-  writes: {}
-  ownership_flows: {}
+read_ref::copy_then_mutate(p0: &Pair)
 
-Function: read_ref::copy_whole_then_consume (1 params)
-  writes: {}
-  ownership_flows: {}
+read_ref::copy_whole_then_consume(p0: &Pair)
 
-Function: read_ref::use_val (1 params)
-  writes: {}
-  ownership_flows: {}
+read_ref::use_val(p0: u64)

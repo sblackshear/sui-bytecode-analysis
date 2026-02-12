@@ -1,39 +1,40 @@
 ---
 source: tests/write_set_tests.rs
-expression: "format_module(&bytecode, &param_counts, \"vectors\")"
+expression: output
 ---
-Function: vectors::mutate_element_field (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
-  ownership_flows: {}
+vectors::mutate_element_field(p0: &mut vector<Point>, p1: u64)
+  writes:
+    p0[Env(p1)].x
 
-Function: vectors::mutate_field_via_ref (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
-  ownership_flows: {}
+vectors::mutate_field_via_ref(p0: &mut vector<Container>, p1: u64)
+  writes:
+    p0[Env(p1)].data.x
+    p0[Env(p1)].data.y
 
-Function: vectors::mutate_multiple_fields (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
-  ownership_flows: {}
+vectors::mutate_multiple_fields(p0: &mut vector<Container>, p1: u64)
+  writes:
+    p0[Env(p1)].count
+    p0[Env(p1)].data.x
+    p0[Env(p1)].data.y
 
-Function: vectors::mutate_nested_field (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
-  ownership_flows: {}
+vectors::mutate_nested_field(p0: &mut vector<Container>, p1: u64)
+  writes:
+    p0[Env(p1)].data.x
 
-Function: vectors::pop (1 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+vectors::pop(p0: &mut vector<u64>)
+  writes:
+    p0[_]
 
-Function: vectors::push (2 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+vectors::push(p0: &mut vector<u64>, p1: u64)
+  writes:
+    p0[_]
 
-Function: vectors::read_element (2 params)
-  writes: {}
-  ownership_flows: {}
+vectors::read_element(p0: &vector<u64>, p1: u64)
 
-Function: vectors::set_element (3 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+vectors::set_element(p0: &mut vector<u64>, p1: u64, p2: u64)
+  writes:
+    p0[Env(p1)]
 
-Function: vectors::swap_elems (3 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+vectors::swap_elems(p0: &mut vector<u64>, p1: u64, p2: u64)
+  writes:
+    p0[_]

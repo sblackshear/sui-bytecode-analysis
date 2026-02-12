@@ -13,6 +13,7 @@
 //! field offsets: when an index/key is a known constant, we can use a precise
 //! offset (e.g. `v[2]` instead of `v[_]`) and enable strong updates.
 
+use crate::access_path::AccessPath;
 use crate::dataflow::domains::{AbstractDomain, JoinResult};
 use move_binary_format::normalized;
 use move_core_types::account_address::AccountAddress;
@@ -32,10 +33,17 @@ pub enum Constant {
     Address(AccountAddress),
 }
 
-/// Abstract value: either a known constant or unknown.
+/// Abstract value: a known constant, an environment-captured value, or unknown.
+///
+/// `Env(AccessPath)` represents "the value at this access path as it existed at
+/// function entry." This is deterministic per call — if a parameter is used as
+/// a dynamic field key or vector index without being reassigned, we track it as
+/// `Env(Formal(i))` rather than `Unknown`, enabling strong updates and precise
+/// field tracking.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Constant(Constant),
+    Env(AccessPath),
     Unknown,
 }
 
@@ -121,6 +129,11 @@ impl Value {
     pub fn is_unknown(&self) -> bool {
         matches!(self, Value::Unknown)
     }
+
+    /// Return `true` if this value is deterministic (constant or env-captured).
+    pub fn is_deterministic(&self) -> bool {
+        !self.is_unknown()
+    }
 }
 
 impl AbstractDomain for Value {
@@ -130,7 +143,9 @@ impl AbstractDomain for Value {
             (Value::Unknown, _) => JoinResult::Unchanged,
             // Same constant — no change.
             (Value::Constant(a), Value::Constant(b)) if a == b => JoinResult::Unchanged,
-            // Different constant or self is constant and other is unknown — widen.
+            // Same env — no change.
+            (Value::Env(a), Value::Env(b)) if a == b => JoinResult::Unchanged,
+            // Different values or cross-kind — widen.
             _ => {
                 *self = Value::Unknown;
                 JoinResult::Changed
@@ -161,6 +176,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Constant(c) => write!(f, "{}", c),
+            Value::Env(ap) => write!(f, "Env({})", ap),
             Value::Unknown => f.write_str("_"),
         }
     }
@@ -242,10 +258,7 @@ mod tests {
     #[test]
     fn test_display() {
         assert_eq!(format!("{}", Value::Constant(Constant::Num(42))), "42");
-        assert_eq!(
-            format!("{}", Value::Constant(Constant::Bool(true))),
-            "true"
-        );
+        assert_eq!(format!("{}", Value::Constant(Constant::Bool(true))), "true");
         assert_eq!(format!("{}", Value::Unknown), "_");
     }
 
@@ -277,8 +290,7 @@ mod tests {
     #[test]
     fn test_from_move_value_address() {
         // Address values should be converted to Constant::Address
-        let addr = AccountAddress::from_hex_literal("0x123456789abcdef")
-            .expect("valid address");
+        let addr = AccountAddress::from_hex_literal("0x123456789abcdef").expect("valid address");
         let value = Value::from_move_value(&MoveValue::Address(addr));
         match value {
             Value::Constant(Constant::Address(stored_addr)) => {
@@ -302,8 +314,7 @@ mod tests {
 
     #[test]
     fn test_address_constant_display() {
-        let addr = AccountAddress::from_hex_literal("0x123456789abcdef")
-            .expect("valid address");
+        let addr = AccountAddress::from_hex_literal("0x123456789abcdef").expect("valid address");
         let addr_const = Constant::Address(addr);
         let display = format!("{}", addr_const);
         assert!(display.starts_with("@0x"));
@@ -350,8 +361,7 @@ mod tests {
 
     #[test]
     fn test_join_same_address_constant() {
-        let addr = AccountAddress::from_hex_literal("0x123456789abcdef")
-            .expect("valid address");
+        let addr = AccountAddress::from_hex_literal("0x123456789abcdef").expect("valid address");
         let mut v1 = Value::Constant(Constant::Address(addr));
         let v2 = Value::Constant(Constant::Address(addr));
         assert_eq!(v1.join(&v2), JoinResult::Unchanged);
@@ -400,5 +410,95 @@ mod tests {
         let value = Value::Constant(Constant::Address(addr));
         assert!(value.is_constant());
         assert!(!value.is_unknown());
+    }
+
+    // ─── Env tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn test_env_join_same() {
+        use crate::access_path::{AccessPath, Root};
+        let ap = AccessPath::new_root(Root::formal(0));
+        let mut v1 = Value::Env(ap.clone());
+        let v2 = Value::Env(ap);
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+        assert!(matches!(v1, Value::Env(_)));
+    }
+
+    #[test]
+    fn test_env_join_different() {
+        use crate::access_path::{AccessPath, Root};
+        let mut v1 = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let v2 = Value::Env(AccessPath::new_root(Root::formal(1)));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_env_join_with_constant() {
+        use crate::access_path::{AccessPath, Root};
+        let mut v1 = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let v2 = Value::Constant(Constant::Num(42));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_constant_join_with_env() {
+        use crate::access_path::{AccessPath, Root};
+        let mut v1 = Value::Constant(Constant::Num(42));
+        let v2 = Value::Env(AccessPath::new_root(Root::formal(0)));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_env_join_with_unknown() {
+        use crate::access_path::{AccessPath, Root};
+        let mut v1 = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let v2 = Value::Unknown;
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_unknown_absorbs_env() {
+        use crate::access_path::{AccessPath, Root};
+        let mut v1 = Value::Unknown;
+        let v2 = Value::Env(AccessPath::new_root(Root::formal(0)));
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_env_display() {
+        use crate::access_path::{AccessPath, Root};
+        let v = Value::Env(AccessPath::new_root(Root::formal(1)));
+        assert_eq!(format!("{}", v), "Env(Formal(1))");
+    }
+
+    #[test]
+    fn test_env_ordering() {
+        use crate::access_path::{AccessPath, Root};
+        let c = Value::Constant(Constant::Num(0));
+        let e = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let u = Value::Unknown;
+        // Constant < Env < Unknown
+        assert!(c < e);
+        assert!(e < u);
+    }
+
+    #[test]
+    fn test_env_predicates() {
+        use crate::access_path::{AccessPath, Root};
+        let e = Value::Env(AccessPath::new_root(Root::formal(0)));
+        assert!(!e.is_constant());
+        assert!(!e.is_unknown());
+        assert!(e.is_deterministic());
+
+        let c = Value::Constant(Constant::Num(1));
+        assert!(c.is_deterministic());
+
+        let u = Value::Unknown;
+        assert!(!u.is_deterministic());
     }
 }

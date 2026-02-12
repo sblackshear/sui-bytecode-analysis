@@ -1,0 +1,13 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+options::destroy_some_then_transfer(p0: MyObj, p1: address)
+  Owned:
+    InnerObj (from p0.inner[0])
+
+options::extract_then_transfer(p0: &mut MyObj, p1: address)
+  writes:
+    p0.inner[0]
+  Owned:
+    InnerObj (from p0.inner[0])

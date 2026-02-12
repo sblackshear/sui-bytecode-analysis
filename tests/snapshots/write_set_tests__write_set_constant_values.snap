@@ -1,97 +1,102 @@
 ---
 source: tests/write_set_tests.rs
-assertion_line: 304
-expression: "format_module(&bytecode, &param_counts, \"constant_values\")"
+expression: output
 ---
-Function: constant_values::copy_to_transferred_object (2 params)
-  writes: {Formal(0): Tracked, CallReturn{B0,9,0}: Tracked}
-  ownership_flows:
-    Owned: {(AccessPath { root: Formal(0), offsets: [] }, Datatype(Datatype { module: ModuleId { address: 0000000000000000000000000000000000000000000000000000000000000000, name: "constant_values" }, name: "Child", type_arguments: [] }))}
+constant_values::copy_to_transferred_object(p0: Child, p1: &mut tx_context::TxContext)
+  writes:
+    p0.v
+  Owned:
+    Child (from p0)
 
-Function: constant_values::df_add_bool_key (1 params)
-  writes: {Formal(0)/{true}: Tracked}
-  ownership_flows: {}
+constant_values::df_add_bool_key(p0: &mut Registry)
+  writes:
+    p0.{true}
 
-Function: constant_values::df_add_const_key (1 params)
-  writes: {Formal(0)/{5}: Tracked}
-  ownership_flows: {}
+constant_values::df_add_const_key(p0: &mut Registry)
+  writes:
+    p0.{5}
 
-Function: constant_values::df_add_key_via_local (1 params)
-  writes: {Formal(0)/{99}: Tracked}
-  ownership_flows: {}
+constant_values::df_add_key_via_local(p0: &mut Registry)
+  writes:
+    p0.{99}
 
-Function: constant_values::df_add_runtime_key (3 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+constant_values::df_add_runtime_key(p0: &mut Registry, p1: u64, p2: u64)
+  writes:
+    p0.{Env(p1)}
 
-Function: constant_values::df_add_two_keys (1 params)
-  writes: {Formal(0)/{1}: Tracked, Formal(0)/{2}: Tracked}
-  ownership_flows: {}
+constant_values::df_add_two_keys(p0: &mut Registry)
+  writes:
+    p0.{1}
+    p0.{2}
 
-Function: constant_values::df_mutate_const_key (1 params)
-  writes: {Formal(0)/{7}: Tracked}
-  ownership_flows: {}
+constant_values::df_mutate_const_key(p0: &mut Registry)
+  writes:
+    p0.{7}
 
-Function: constant_values::df_remove_const_key (1 params)
-  writes: {Formal(0)/{10}: Tracked}
-  ownership_flows: {}
+constant_values::df_remove_const_key(p0: &mut Registry)
+  writes:
+    p0.{10}
 
-Function: constant_values::dof_add_const_key (2 params)
-  writes: {Formal(0)/{3}: Tracked}
-  ownership_flows: {}
+constant_values::dof_add_const_key(p0: &mut Registry, p1: Child)
+  writes:
+    p0.{3}
 
-Function: constant_values::dof_add_runtime_key (3 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+constant_values::dof_add_runtime_key(p0: &mut Registry, p1: u64, p2: Child)
+  writes:
+    p0.{Env(p1)}
 
-Function: constant_values::dof_mutate_const_key (1 params)
-  writes: {Formal(0)/{42}.v: Tracked}
-  ownership_flows: {}
+constant_values::dof_mutate_const_key(p0: &mut Registry)
+  writes:
+    p0.{42}.v
 
-Function: constant_values::field_to_df_key (2 params)
-  writes: {Formal(0).key: Tracked, Formal(1)/{_}: Tracked}
-  ownership_flows: {}
+constant_values::field_to_df_key(p0: &mut Container, p1: &mut Registry)
+  writes:
+    p0.key
+    p1.{_}
 
-Function: constant_values::field_to_vec_index (2 params)
-  writes: {Formal(0).index: Tracked, Formal(1)[_]: Tracked}
-  ownership_flows: {}
+constant_values::field_to_vec_index(p0: &mut Container, p1: &mut vector<u64>)
+  writes:
+    p0.index
+    p1[_]
 
-Function: constant_values::vec_mutate_field_const_index (1 params)
-  writes: {Formal(0)[0].x: Tracked}
-  ownership_flows: {}
+constant_values::vec_mutate_field_const_index(p0: &mut vector<Point>)
+  writes:
+    p0[0].x
 
-Function: constant_values::vec_mutate_field_runtime_index (2 params)
-  writes: {Formal(0)[_]/*: Tracked}
-  ownership_flows: {}
+constant_values::vec_mutate_field_runtime_index(p0: &mut vector<Point>, p1: u64)
+  writes:
+    p0[Env(p1)].x
 
-Function: constant_values::vec_mutate_two_fields_const (1 params)
-  writes: {Formal(0)[1].x: Tracked, Formal(0)[1].y: Tracked}
-  ownership_flows: {}
+constant_values::vec_mutate_two_fields_const(p0: &mut vector<Point>)
+  writes:
+    p0[1].x
+    p0[1].y
 
-Function: constant_values::vec_push_always_unknown (1 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+constant_values::vec_push_always_unknown(p0: &mut vector<u64>)
+  writes:
+    p0[_]
 
-Function: constant_values::vec_set_index_three (1 params)
-  writes: {Formal(0)[3]: Tracked}
-  ownership_flows: {}
+constant_values::vec_set_index_three(p0: &mut vector<u64>)
+  writes:
+    p0[3]
 
-Function: constant_values::vec_set_literal_index (1 params)
-  writes: {Formal(0)[0]: Tracked}
-  ownership_flows: {}
+constant_values::vec_set_literal_index(p0: &mut vector<u64>)
+  writes:
+    p0[0]
 
-Function: constant_values::vec_set_runtime_index (2 params)
-  writes: {Formal(0)[_]: Tracked}
-  ownership_flows: {}
+constant_values::vec_set_runtime_index(p0: &mut vector<u64>, p1: u64)
+  writes:
+    p0[Env(p1)]
 
-Function: constant_values::vec_set_two_indices (1 params)
-  writes: {Formal(0)[0]: Tracked, Formal(0)[1]: Tracked}
-  ownership_flows: {}
+constant_values::vec_set_two_indices(p0: &mut vector<u64>)
+  writes:
+    p0[0]
+    p0[1]
 
-Function: constant_values::vec_set_u8_index (1 params)
-  writes: {Formal(0)[2]: Tracked}
-  ownership_flows: {}
+constant_values::vec_set_u8_index(p0: &mut vector<u64>)
+  writes:
+    p0[2]
 
-Function: constant_values::vec_set_via_local (1 params)
-  writes: {Formal(0)[5]: Tracked}
-  ownership_flows: {}
+constant_values::vec_set_via_local(p0: &mut vector<u64>)
+  writes:
+    p0[5]

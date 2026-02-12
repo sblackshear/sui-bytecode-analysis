@@ -1,47 +1,50 @@
 ---
 source: tests/write_set_tests.rs
-expression: "format_module(&bytecode, &param_counts, \"dynamic_fields\")"
+expression: output
 ---
-Function: dynamic_fields::df_add (3 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+dynamic_fields::df_add(p0: &mut Registry, p1: u64, p2: u64)
+  writes:
+    p0.{Env(p1)}
 
-Function: dynamic_fields::df_mutate (2 params)
-  writes: {Formal(0)/{_}/*: Tracked}
-  ownership_flows: {}
+dynamic_fields::df_mutate(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}
 
-Function: dynamic_fields::df_remove (2 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+dynamic_fields::df_remove(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}
 
-Function: dynamic_fields::df_remove_if_exists (2 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+dynamic_fields::df_remove_if_exists(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}
 
-Function: dynamic_fields::df_write_inner_field (2 params)
-  writes: {Formal(0)/{_}/*: Tracked}
-  ownership_flows: {}
+dynamic_fields::df_write_inner_field(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}.f
 
-Function: dynamic_fields::dof_add (3 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+dynamic_fields::dof_add(p0: &mut Registry, p1: u64, p2: Child)
+  writes:
+    p0.{Env(p1)}
 
-Function: dynamic_fields::dof_mutate (2 params)
-  writes: {Formal(0)/{_}/*: Tracked}
-  ownership_flows: {}
+dynamic_fields::dof_mutate(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}.v
 
-Function: dynamic_fields::dof_remove (2 params)
-  writes: {Formal(0)/{_}: Tracked}
-  ownership_flows: {}
+dynamic_fields::dof_remove(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}
 
-Function: dynamic_fields::dof_write_field_via_ref (2 params)
-  writes: {Formal(0)/{_}/*: Tracked}
-  ownership_flows: {}
+dynamic_fields::dof_write_field_via_ref(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}.data.x
+    p0.{Env(p1)}.data.y
 
-Function: dynamic_fields::dof_write_multiple_fields (2 params)
-  writes: {Formal(0)/{_}/*: Tracked}
-  ownership_flows: {}
+dynamic_fields::dof_write_multiple_fields(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}.count
+    p0.{Env(p1)}.data.x
+    p0.{Env(p1)}.data.y
 
-Function: dynamic_fields::dof_write_nested_field (2 params)
-  writes: {Formal(0)/{_}/*: Tracked}
-  ownership_flows: {}
+dynamic_fields::dof_write_nested_field(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{Env(p1)}.data.x
