@@ -821,11 +821,7 @@ impl WriteSet {
             "extract" | "swap" => {
                 if let Some(opt_arg) = args.first() {
                     let opt_aliases = resolve_trivial(state, opt_arg);
-                    record_writes_with_offset(
-                        &mut state.writes,
-                        &opt_aliases,
-                        index_zero.clone(),
-                    );
+                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero.clone());
                     // Alias the return value to opt[0].
                     let extended: AliasSet = opt_aliases
                         .iter()
@@ -848,11 +844,7 @@ impl WriteSet {
             "fill" => {
                 if let Some(opt_arg) = args.first() {
                     let opt_aliases = resolve_trivial(state, opt_arg);
-                    record_writes_with_offset(
-                        &mut state.writes,
-                        &opt_aliases,
-                        index_zero,
-                    );
+                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero);
                 }
                 true
             }
@@ -863,11 +855,7 @@ impl WriteSet {
             "swap_or_fill" => {
                 if let Some(opt_arg) = args.first() {
                     let opt_aliases = resolve_trivial(state, opt_arg);
-                    record_writes_with_offset(
-                        &mut state.writes,
-                        &opt_aliases,
-                        index_zero,
-                    );
+                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero);
                     // Alias return to the option path (the old container).
                     if let Some(r) = lhs.first() {
                         state.reg_aliases.insert(r.name, opt_aliases);
@@ -2098,11 +2086,7 @@ mod tests {
                             arg: 0,
                         },
                     },
-                    option_call(
-                        "extract",
-                        vec![make_reg(1)],
-                        vec![trivial_mut_ref_reg(0)],
-                    ),
+                    option_call("extract", vec![make_reg(1)], vec![trivial_mut_ref_reg(0)]),
                     Instruction::Return(vec![]),
                 ],
             )],
@@ -2357,11 +2341,7 @@ mod tests {
                         },
                     },
                     // r2 = option::extract(r1) — aliases Formal(0).opt[0]
-                    option_call(
-                        "extract",
-                        vec![make_reg(2)],
-                        vec![trivial_mut_ref_reg(1)],
-                    ),
+                    option_call("extract", vec![make_reg(2)], vec![trivial_mut_ref_reg(1)]),
                     // transfer::transfer(r2, @0x0)
                     Instruction::AssignReg {
                         lhs: vec![],
