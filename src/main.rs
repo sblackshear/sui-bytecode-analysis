@@ -12,6 +12,7 @@ use sui_bytecode_analysis::{
     BytecodeTestRunner, StubGenerator, corpus, dataflow::analyses::write_set, display, entrypoints,
     graphql, object_metadata, package_diff,
 };
+use sui_types::base_types::ObjectID;
 
 #[derive(Parser)]
 #[command(name = "sui-bytecode-test")]
@@ -77,11 +78,11 @@ enum Commands {
     SummarizeUpgrades {
         /// First (before) package object ID
         #[arg(long)]
-        before: String,
+        before: ObjectID,
 
         /// Second (after) package object ID
         #[arg(long)]
-        after: String,
+        after: ObjectID,
 
         /// Target Sui network
         #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
@@ -261,13 +262,9 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_summarize_upgrades(before: String, after: String, network: CliNetwork) -> Result<()> {
-    let canonical_before = AccountAddress::from_hex_literal(&before)
-        .map(|addr| format!("{addr:#x}"))
-        .map_err(|e| anyhow::anyhow!("invalid before package ID '{before}': {e}"))?;
-    let canonical_after = AccountAddress::from_hex_literal(&after)
-        .map(|addr| format!("{addr:#x}"))
-        .map_err(|e| anyhow::anyhow!("invalid after package ID '{after}': {e}"))?;
+fn run_summarize_upgrades(before: ObjectID, after: ObjectID, network: CliNetwork) -> Result<()> {
+    let before_str = before.to_string();
+    let after_str = after.to_string();
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -276,33 +273,60 @@ fn run_summarize_upgrades(before: String, after: String, network: CliNetwork) ->
 
     // Check lineage: fetch all versions from one package and verify the other appears.
     println!("Checking package lineage...");
-    let versions =
-        graphql::fetch_all_package_versions(&client, sui_network, &canonical_before, 50, None)?;
+    let mut versions =
+        graphql::fetch_all_package_versions(&client, sui_network, &before_str, 50, None)?;
 
-    let before_found = versions.iter().any(|v| v.address == canonical_before);
-    let after_found = versions.iter().any(|v| v.address == canonical_after);
+    let before_found = versions.iter().any(|v| v.address == before_str);
+    let after_found = versions.iter().any(|v| v.address == after_str);
 
     if !before_found || !after_found {
         // Try from the other direction.
-        let versions2 =
-            graphql::fetch_all_package_versions(&client, sui_network, &canonical_after, 50, None)?;
-        let before_found2 = versions2.iter().any(|v| v.address == canonical_before);
-        let after_found2 = versions2.iter().any(|v| v.address == canonical_after);
+        versions = graphql::fetch_all_package_versions(&client, sui_network, &after_str, 50, None)?;
+        let before_found2 = versions.iter().any(|v| v.address == before_str);
+        let after_found2 = versions.iter().any(|v| v.address == after_str);
         if !before_found2 || !after_found2 {
             anyhow::bail!(
-                "packages {canonical_before} and {canonical_after} do not appear to be \
+                "packages {before} and {after} do not appear to be \
                  part of the same upgrade lineage"
             );
         }
     }
-    println!(
-        "Confirmed: both packages are in the same lineage ({} versions found)",
-        versions.len()
-    );
+
+    // Verify version ordering: before must be an older version than after.
+    let before_version = versions
+        .iter()
+        .find(|v| v.address == before_str)
+        .and_then(|v| v.version);
+    let after_version = versions
+        .iter()
+        .find(|v| v.address == after_str)
+        .and_then(|v| v.version);
+
+    match (before_version, after_version) {
+        (Some(bv), Some(av)) if bv >= av => {
+            anyhow::bail!(
+                "before package {before} (version {bv}) is not older than \
+                 after package {after} (version {av}); swap the arguments"
+            );
+        }
+        (Some(bv), Some(av)) => {
+            println!(
+                "Confirmed: both packages are in the same lineage \
+                 ({} versions found, comparing v{bv} -> v{av})",
+                versions.len()
+            );
+        }
+        _ => {
+            println!(
+                "Confirmed: both packages are in the same lineage ({} versions found)",
+                versions.len()
+            );
+        }
+    }
 
     // Fetch bytecode modules for both packages.
-    println!("Fetching before package ({canonical_before})...");
-    let before_modules = graphql::fetch_package_modules(&client, sui_network, &canonical_before)?;
+    println!("Fetching before package ({before})...");
+    let before_modules = graphql::fetch_package_modules(&client, sui_network, &before_str)?;
     println!(
         "  {} modules: {}",
         before_modules.len(),
@@ -313,8 +337,8 @@ fn run_summarize_upgrades(before: String, after: String, network: CliNetwork) ->
             .join(", ")
     );
 
-    println!("Fetching after package ({canonical_after})...");
-    let after_modules = graphql::fetch_package_modules(&client, sui_network, &canonical_after)?;
+    println!("Fetching after package ({after})...");
+    let after_modules = graphql::fetch_package_modules(&client, sui_network, &after_str)?;
     println!(
         "  {} modules: {}",
         after_modules.len(),

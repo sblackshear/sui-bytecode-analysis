@@ -82,11 +82,21 @@ pub fn diff_packages(
             .difference(&bi.types)
             .map(|s| s.to_string())
             .collect();
+        // Type removal should never happen in a valid upgrade (the type system forbids it).
+        // If we see any, warn rather than silently including them.
         let types_removed: Vec<String> = bi
             .types
             .difference(&ai.types)
             .map(|s| s.to_string())
             .collect();
+        if !types_removed.is_empty() {
+            eprintln!(
+                "WARNING: module `{module_name}` appears to have removed types {:?}. \
+                 This should be impossible in a valid upgrade — the data may be corrupt \
+                 or the packages may not actually be sequential versions.",
+                types_removed
+            );
+        }
         let functions_added: Vec<String> = ai
             .functions
             .difference(&bi.functions)
@@ -310,6 +320,49 @@ fn extract_function_section(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Unified diff
+// ---------------------------------------------------------------------------
+
+/// Produce a unified-diff style output from two multi-line strings.
+fn unified_diff(before: &str, after: &str) -> String {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let m = a.len();
+    let n = b.len();
+
+    // Build LCS table.
+    let mut dp = vec![vec![0u32; n + 1]; m + 1];
+    for i in 1..=m {
+        for j in 1..=n {
+            dp[i][j] = if a[i - 1] == b[j - 1] {
+                dp[i - 1][j - 1] + 1
+            } else {
+                dp[i - 1][j].max(dp[i][j - 1])
+            };
+        }
+    }
+
+    // Backtrack to produce diff lines.
+    let mut lines: Vec<String> = Vec::new();
+    let (mut i, mut j) = (m, n);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
+            lines.push(format!(" {}", a[i - 1]));
+            i -= 1;
+            j -= 1;
+        } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
+            lines.push(format!("+{}", b[j - 1]));
+            j -= 1;
+        } else {
+            lines.push(format!("-{}", a[i - 1]));
+            i -= 1;
+        }
+    }
+    lines.reverse();
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
 // Display
 // ---------------------------------------------------------------------------
 
@@ -357,12 +410,8 @@ impl PackageDiff {
             }
             for fc in &diff.functions_changed {
                 println!("  Function changed: {}", fc.name);
-                println!("    --- before ---");
-                for line in fc.before_text.lines() {
-                    println!("    {line}");
-                }
-                println!("    --- after ---");
-                for line in fc.after_text.lines() {
+                let diff_text = unified_diff(&fc.before_text, &fc.after_text);
+                for line in diff_text.lines() {
                     println!("    {line}");
                 }
                 println!();
