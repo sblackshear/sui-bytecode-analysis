@@ -28,7 +28,7 @@ use crate::access_path_trie::AccessPathTrie;
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
 use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
-use crate::value::Value;
+use crate::value::{BytecodeLoc, Value};
 
 type Type = normalized::Type<Symbol>;
 
@@ -262,14 +262,20 @@ pub struct WriteSet {
     sui_addr: AccountAddress,
     /// The Move standard library address (0x1), cached.
     std_addr: AccountAddress,
+    /// Fully qualified module ID for globally unique bytecode locations.
+    func_module: normalized::ModuleId<Symbol>,
+    /// Function name for globally unique bytecode locations.
+    func_name: Symbol,
 }
 
 impl WriteSet {
-    pub fn new() -> Self {
+    pub fn new(func_module: normalized::ModuleId<Symbol>, func_name: Symbol) -> Self {
         Self {
             current_label: std::cell::Cell::new(0),
             sui_addr: sui_addr(),
             std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
+            func_module,
+            func_name,
         }
     }
 }
@@ -612,6 +618,11 @@ impl WriteSet {
             return;
         }
 
+        // ── Object module calls ──────────────────────────────────────────
+        if self.handle_object_call(state, lhs, target, args, label, idx) {
+            return;
+        }
+
         // 1. Conservative write handling: for each &mut arg, assume the
         //    callee may write through it.  For by-value args, only record
         //    a write when the callee returns something (lhs is non-empty);
@@ -665,6 +676,82 @@ impl WriteSet {
                 .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
             state.reg_values.insert(r.name, Value::Unknown);
         }
+    }
+
+    /// Handle calls to `0x2::object` module functions.
+    ///
+    /// Models `object::new` (FreshUID allocation) and pure identity accessors
+    /// (`uid_to_inner`, `uid_as_inner`, `uid_to_address`, `uid_to_bytes`,
+    /// `id_to_address`, `id_to_bytes`) that propagate the abstract value from
+    /// their first argument without recording any writes.
+    ///
+    /// Returns `true` if the call was handled.
+    fn handle_object_call(
+        &self,
+        state: &mut WriteSetState,
+        lhs: &[Register],
+        target: &(normalized::ModuleId<Symbol>, Symbol),
+        args: &[Trivial],
+        label: Label,
+        idx: usize,
+    ) -> bool {
+        if target.0.address != self.sui_addr || target.0.name.as_str() != "object" {
+            return false;
+        }
+
+        match target.1.as_str() {
+            // ── object::new(ctx) → FreshUID at this allocation site ──
+            "new" => {
+                // Conservative write for &mut TxContext arg.
+                for arg in args {
+                    if let Trivial::Register(r) = arg {
+                        if is_mut_ref(&r.ty) {
+                            let aliases =
+                                state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
+                            record_writes(&mut state.writes, &aliases);
+                        }
+                    }
+                }
+                // Return register: CallReturn root + FreshUID value.
+                let loc = BytecodeLoc {
+                    module_id: self.func_module.clone(),
+                    func_name: self.func_name,
+                    label,
+                    instr_idx: idx,
+                };
+                for (return_idx, r) in lhs.iter().enumerate() {
+                    let cr_root = Root::call_return(label, idx, return_idx);
+                    state
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                    state
+                        .reg_values
+                        .insert(r.name, Value::FreshUID(loc.clone()));
+                }
+            }
+
+            // ── Pure identity accessors: propagate value from arg[0] ─
+            // These are all read-only field accesses in the Sui framework
+            // that extract identity information from UID/ID values.
+            // None take &mut, none write anything.
+            "uid_to_inner" | "uid_as_inner" | "uid_to_address" | "uid_to_bytes"
+            | "id_to_address" | "id_to_bytes" => {
+                let val = args
+                    .first()
+                    .map(|a| resolve_value(state, a))
+                    .unwrap_or(Value::Unknown);
+                for (return_idx, r) in lhs.iter().enumerate() {
+                    let cr_root = Root::call_return(label, idx, return_idx);
+                    state
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                    state.reg_values.insert(r.name, val.clone());
+                }
+            }
+
+            _ => return false,
+        }
+        true
     }
 
     /// Handle calls to `0x2::dynamic_field` and `0x2::dynamic_object_field`
@@ -924,9 +1011,15 @@ impl fmt::Display for FunctionSummary {
 /// Run the write-set analysis on a single function.
 ///
 /// `num_params` is the number of formal parameters (locals 0..num_params are
-/// treated as formals).
-pub fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
-    let transfer = WriteSet::new();
+/// treated as formals). `module_id` and `func_name` identify the function
+/// globally for allocation-site abstraction in `Value::FreshUID`.
+pub fn analyze(
+    func: &Function,
+    num_params: usize,
+    module_id: normalized::ModuleId<Symbol>,
+    func_name: Symbol,
+) -> FunctionSummary {
+    let transfer = WriteSet::new(module_id, func_name);
     let init = initial_state(num_params);
 
     // We need to manually drive the fixpoint because the transfer function
@@ -1122,6 +1215,18 @@ mod tests {
             address: sui_addr(),
             name: sym("transfer"),
         }
+    }
+
+    fn test_module_id() -> normalized::ModuleId<Symbol> {
+        normalized::ModuleId {
+            address: AccountAddress::from_hex_literal("0xcafe").unwrap(),
+            name: sym("test_module"),
+        }
+    }
+
+    /// Local wrapper so existing tests don't need to pass module_id/func_name.
+    fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
+        super::analyze(func, num_params, test_module_id(), sym("test"))
     }
 
     // ─── Tests ───────────────────────────────────────────────────────────

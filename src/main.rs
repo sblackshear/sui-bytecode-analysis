@@ -198,7 +198,11 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                     module_name.as_str(),
                 );
 
-                let summary = write_set::analyze(func, num_params);
+                let module_id = move_binary_format::normalized::ModuleId {
+                    address: package.address,
+                    name: *module_name,
+                };
+                let summary = write_set::analyze(func, num_params, module_id, *func_name);
 
                 // Skip functions with no writes and no ownership flows (unless entrypoint or init)
                 if summary.writes.is_empty()

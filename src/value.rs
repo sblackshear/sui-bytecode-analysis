@@ -18,6 +18,7 @@ use crate::dataflow::domains::{AbstractDomain, JoinResult};
 use move_binary_format::normalized;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::runtime_value::MoveValue;
+use move_stackless_bytecode_2::ast::Label;
 use move_symbol_pool::Symbol;
 use std::fmt;
 
@@ -33,17 +34,38 @@ pub enum Constant {
     Address(AccountAddress),
 }
 
-/// Abstract value: a known constant, an environment-captured value, or unknown.
+/// A globally unique bytecode location: fully-qualified function identity +
+/// basic block label + instruction index. Used for allocation-site abstraction
+/// in `Value::FreshUID`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BytecodeLoc {
+    /// Module containing this instruction.
+    pub module_id: normalized::ModuleId<Symbol>,
+    /// Function containing this instruction.
+    pub func_name: Symbol,
+    /// Basic block label.
+    pub label: Label,
+    /// Instruction index within the block.
+    pub instr_idx: usize,
+}
+
+/// Abstract value: a known constant, an environment-captured value, a fresh
+/// UID, or unknown.
 ///
 /// `Env(AccessPath)` represents "the value at this access path as it existed at
 /// function entry." This is deterministic per call — if a parameter is used as
 /// a dynamic field key or vector index without being reassigned, we track it as
 /// `Env(Formal(i))` rather than `Unknown`, enabling strong updates and precise
 /// field tracking.
+///
+/// `FreshUID(BytecodeLoc)` represents a fresh UID created by `object::new()` at
+/// a specific allocation site. Each call site produces a distinct abstract value,
+/// preventing false aliasing between UIDs from different `object::new()` calls.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Constant(Constant),
     Env(AccessPath),
+    FreshUID(BytecodeLoc),
     Unknown,
 }
 
@@ -145,6 +167,8 @@ impl AbstractDomain for Value {
             (Value::Constant(a), Value::Constant(b)) if a == b => JoinResult::Unchanged,
             // Same env — no change.
             (Value::Env(a), Value::Env(b)) if a == b => JoinResult::Unchanged,
+            // Same fresh UID — no change.
+            (Value::FreshUID(a), Value::FreshUID(b)) if a == b => JoinResult::Unchanged,
             // Different values or cross-kind — widen.
             _ => {
                 *self = Value::Unknown;
@@ -177,6 +201,7 @@ impl fmt::Display for Value {
         match self {
             Value::Constant(c) => write!(f, "{}", c),
             Value::Env(ap) => write!(f, "Env({})", ap),
+            Value::FreshUID(_) => f.write_str("@UID"),
             Value::Unknown => f.write_str("_"),
         }
     }
@@ -500,5 +525,96 @@ mod tests {
 
         let u = Value::Unknown;
         assert!(!u.is_deterministic());
+    }
+
+    // ─── FreshUID tests ──────────────────────────────────────────────
+
+    fn test_bytecode_loc(label: usize, instr_idx: usize) -> super::BytecodeLoc {
+        super::BytecodeLoc {
+            module_id: normalized::ModuleId {
+                address: AccountAddress::from_hex_literal("0xcafe").unwrap(),
+                name: Symbol::from("test_module"),
+            },
+            func_name: Symbol::from("test_fn"),
+            label,
+            instr_idx,
+        }
+    }
+
+    #[test]
+    fn test_fresh_uid_join_same() {
+        let loc = test_bytecode_loc(0, 1);
+        let mut v1 = Value::FreshUID(loc.clone());
+        let v2 = Value::FreshUID(loc);
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+        assert!(matches!(v1, Value::FreshUID(_)));
+    }
+
+    #[test]
+    fn test_fresh_uid_join_different_loc() {
+        let mut v1 = Value::FreshUID(test_bytecode_loc(0, 1));
+        let v2 = Value::FreshUID(test_bytecode_loc(0, 2));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_fresh_uid_join_with_constant() {
+        let mut v1 = Value::FreshUID(test_bytecode_loc(0, 1));
+        let v2 = Value::Constant(Constant::Num(42));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_fresh_uid_join_with_env() {
+        use crate::access_path::{AccessPath, Root};
+        let mut v1 = Value::FreshUID(test_bytecode_loc(0, 1));
+        let v2 = Value::Env(AccessPath::new_root(Root::formal(0)));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_fresh_uid_join_with_unknown() {
+        let mut v1 = Value::FreshUID(test_bytecode_loc(0, 1));
+        let v2 = Value::Unknown;
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_unknown_absorbs_fresh_uid() {
+        let mut v1 = Value::Unknown;
+        let v2 = Value::FreshUID(test_bytecode_loc(0, 1));
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_fresh_uid_display() {
+        let v = Value::FreshUID(test_bytecode_loc(0, 1));
+        assert_eq!(format!("{}", v), "@UID");
+    }
+
+    #[test]
+    fn test_fresh_uid_ordering() {
+        use crate::access_path::{AccessPath, Root};
+        let c = Value::Constant(Constant::Num(0));
+        let e = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let uid = Value::FreshUID(test_bytecode_loc(0, 1));
+        let u = Value::Unknown;
+        // Constant < Env < FreshUID < Unknown
+        assert!(c < e);
+        assert!(e < uid);
+        assert!(uid < u);
+    }
+
+    #[test]
+    fn test_fresh_uid_predicates() {
+        let uid = Value::FreshUID(test_bytecode_loc(0, 1));
+        assert!(!uid.is_constant());
+        assert!(!uid.is_unknown());
+        assert!(uid.is_deterministic());
     }
 }
