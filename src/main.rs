@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
     BytecodeTestRunner, StubGenerator, corpus, dataflow::analyses::write_set, display, entrypoints,
-    graphql, object_metadata,
+    graphql, object_metadata, package_diff,
 };
 
 #[derive(Parser)]
@@ -71,6 +71,21 @@ enum Commands {
         /// Show all functions including non-entrypoints
         #[arg(long)]
         all_functions: bool,
+    },
+
+    /// Compare two versions of a package and show what changed
+    SummarizeUpgrades {
+        /// First (before) package object ID
+        #[arg(long)]
+        before: String,
+
+        /// Second (after) package object ID
+        #[arg(long)]
+        after: String,
+
+        /// Target Sui network
+        #[arg(long, value_enum, default_value_t = CliNetwork::Mainnet)]
+        network: CliNetwork,
     },
 
     /// Find all on-chain versions of a package using Sui beta GraphQL
@@ -246,6 +261,78 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
     Ok(())
 }
 
+fn run_summarize_upgrades(before: String, after: String, network: CliNetwork) -> Result<()> {
+    let canonical_before = AccountAddress::from_hex_literal(&before)
+        .map(|addr| format!("{addr:#x}"))
+        .map_err(|e| anyhow::anyhow!("invalid before package ID '{before}': {e}"))?;
+    let canonical_after = AccountAddress::from_hex_literal(&after)
+        .map(|addr| format!("{addr:#x}"))
+        .map_err(|e| anyhow::anyhow!("invalid after package ID '{after}': {e}"))?;
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let sui_network: graphql::SuiNetwork = network.into();
+
+    // Check lineage: fetch all versions from one package and verify the other appears.
+    println!("Checking package lineage...");
+    let versions =
+        graphql::fetch_all_package_versions(&client, sui_network, &canonical_before, 50, None)?;
+
+    let before_found = versions.iter().any(|v| v.address == canonical_before);
+    let after_found = versions.iter().any(|v| v.address == canonical_after);
+
+    if !before_found || !after_found {
+        // Try from the other direction.
+        let versions2 =
+            graphql::fetch_all_package_versions(&client, sui_network, &canonical_after, 50, None)?;
+        let before_found2 = versions2.iter().any(|v| v.address == canonical_before);
+        let after_found2 = versions2.iter().any(|v| v.address == canonical_after);
+        if !before_found2 || !after_found2 {
+            anyhow::bail!(
+                "packages {canonical_before} and {canonical_after} do not appear to be \
+                 part of the same upgrade lineage"
+            );
+        }
+    }
+    println!(
+        "Confirmed: both packages are in the same lineage ({} versions found)",
+        versions.len()
+    );
+
+    // Fetch bytecode modules for both packages.
+    println!("Fetching before package ({canonical_before})...");
+    let before_modules = graphql::fetch_package_modules(&client, sui_network, &canonical_before)?;
+    println!(
+        "  {} modules: {}",
+        before_modules.len(),
+        before_modules
+            .iter()
+            .map(|m| m.self_id().name().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    println!("Fetching after package ({canonical_after})...");
+    let after_modules = graphql::fetch_package_modules(&client, sui_network, &canonical_after)?;
+    println!(
+        "  {} modules: {}",
+        after_modules.len(),
+        after_modules
+            .iter()
+            .map(|m| m.self_id().name().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // Run the diff.
+    println!("\nComputing diff...\n");
+    let diff = package_diff::diff_packages(&before_modules, &after_modules)?;
+    diff.display();
+
+    Ok(())
+}
+
 fn run_package_versions(
     package_id: String,
     network: CliNetwork,
@@ -339,6 +426,11 @@ fn main() -> Result<()> {
             path,
             all_functions,
         } => run_summarize_package(path, all_functions),
+        Commands::SummarizeUpgrades {
+            before,
+            after,
+            network,
+        } => run_summarize_upgrades(before, after, network),
         Commands::PackageVersions {
             package_id,
             network,

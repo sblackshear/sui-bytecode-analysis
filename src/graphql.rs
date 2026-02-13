@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use move_binary_format::file_format::CompiledModule;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug)]
@@ -182,6 +184,116 @@ pub fn fetch_all_package_versions(
     }
 
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Fetch package bytecode modules
+// ---------------------------------------------------------------------------
+
+const PACKAGE_MODULES_QUERY: &str = r#"
+query PackageModules($address: SuiAddress!) {
+  object(address: $address) {
+    asMovePackage {
+      modules {
+        nodes {
+          name
+          bytes
+        }
+      }
+    }
+  }
+}
+"#;
+
+#[derive(Debug, Serialize)]
+struct PackageModulesVars<'a> {
+    address: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackageModulesData {
+    object: Option<ObjectNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ObjectNode {
+    #[serde(rename = "asMovePackage")]
+    as_move_package: Option<MovePackageModules>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MovePackageModules {
+    modules: MoveModuleConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct MoveModuleConnection {
+    nodes: Vec<MoveModuleNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MoveModuleNode {
+    name: String,
+    bytes: Option<String>,
+}
+
+/// Fetch all bytecode modules for a package from the Sui GraphQL API and
+/// return them as deserialized `CompiledModule`s.
+pub fn fetch_package_modules(
+    client: &reqwest::blocking::Client,
+    network: SuiNetwork,
+    package_id: &str,
+) -> Result<Vec<CompiledModule>> {
+    let endpoint = network.beta_graphql_url();
+    let req = GraphQLRequest {
+        query: PACKAGE_MODULES_QUERY,
+        variables: PackageModulesVars {
+            address: package_id,
+        },
+    };
+
+    let response = client
+        .post(endpoint)
+        .json(&req)
+        .send()
+        .with_context(|| format!("failed to fetch package modules from {endpoint}"))?
+        .error_for_status()
+        .with_context(|| format!("GraphQL endpoint returned non-success status: {endpoint}"))?
+        .json::<GraphQLResponse<PackageModulesData>>()
+        .context("failed to decode package modules response")?;
+
+    if let Some(errors) = response.errors {
+        let joined = errors
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!("GraphQL query failed: {joined}");
+    }
+
+    let data = response
+        .data
+        .context("GraphQL response had neither data nor errors")?;
+
+    let pkg = data
+        .object
+        .and_then(|o| o.as_move_package)
+        .with_context(|| format!("object {package_id} is not a Move package or does not exist"))?;
+
+    let mut modules = Vec::new();
+    for node in pkg.modules.nodes {
+        let bytes_b64 = node
+            .bytes
+            .with_context(|| format!("module {} has no bytes", node.name))?;
+        let raw = BASE64
+            .decode(&bytes_b64)
+            .with_context(|| format!("failed to base64-decode module {}", node.name))?;
+        let compiled = CompiledModule::deserialize_with_defaults(&raw)
+            .map_err(|e| anyhow::anyhow!("failed to deserialize module {}: {e}", node.name))?;
+        modules.push(compiled);
+    }
+
+    Ok(modules)
 }
 
 #[cfg(test)]
