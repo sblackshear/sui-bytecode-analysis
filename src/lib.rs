@@ -24,6 +24,7 @@ pub mod display;
 pub mod entrypoints;
 pub mod graphql;
 pub mod object_metadata;
+pub mod package_diff;
 pub mod runner;
 pub mod stub_generator;
 pub mod value;
