@@ -416,9 +416,11 @@ impl WriteSet {
         match op {
             // ── Field borrowing ─────────────────────────────────────
             // reg_aliases[r] = { ap + .field | ap in resolve(base) }
+            // reg_values[r] = base_record.field (if base is a Record)
             DataOp::MutBorrowField(field_ref) | DataOp::ImmBorrowField(field_ref) => {
                 if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
                     let base_aliases = resolve_trivial(state, base);
+                    let base_value = resolve_value(state, base);
                     let field_name = field_ref.field.name;
                     let extended: AliasSet = base_aliases
                         .iter()
@@ -444,7 +446,14 @@ impl WriteSet {
                         })
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
-                    state.reg_values.insert(r.name, Value::Unknown);
+
+                    // Extract field value from Record if possible
+                    let field_value = if let Value::Record(ref map) = base_value {
+                        map.get(&field_name).cloned().unwrap_or(Value::Unknown)
+                    } else {
+                        Value::Unknown
+                    };
+                    state.reg_values.insert(r.name, field_value);
                 }
             }
 
@@ -532,15 +541,31 @@ impl WriteSet {
                 }
             }
 
-            // ── Pack / PackVariant: fresh value with Pack root ──────
-            DataOp::Pack(_) | DataOp::PackVariant(_) => {
+            // ── Pack: fresh value with Pack root + Record tracking ──────
+            DataOp::Pack(struct_ref) => {
                 if let Some(r) = lhs.first() {
                     let pack_root = Root::pack(label, idx);
                     state.reg_aliases.insert(
                         r.name,
                         SetDomain::singleton(AccessPath::new_root(pack_root)),
                     );
-                    state.reg_values.insert(r.name, Value::Unknown);
+
+                    // Build a Record from the packed arguments
+                    let field_names: Vec<Symbol> =
+                        struct_ref.struct_.fields.0.keys().copied().collect();
+
+                    let mut record = std::collections::BTreeMap::new();
+                    for (i, arg) in args.iter().enumerate() {
+                        if let Some(&field_name) = field_names.get(i) {
+                            let value = resolve_value(state, arg);
+                            // Only insert deterministic values (not Unknown)
+                            if !value.is_unknown() {
+                                record.insert(field_name, value);
+                            }
+                        }
+                    }
+
+                    state.reg_values.insert(r.name, Value::Record(record));
                 }
                 for r in lhs.iter().skip(1) {
                     state.reg_aliases.insert(r.name, AliasSet::default());
@@ -548,14 +573,48 @@ impl WriteSet {
                 }
             }
 
-            // ── Unpack: destructure struct → alias each field to base.field
+            // ── PackVariant: fresh value with Pack root + Record tracking ──────
+            DataOp::PackVariant(variant_ref) => {
+                if let Some(r) = lhs.first() {
+                    let pack_root = Root::pack(label, idx);
+                    state.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
+
+                    // Build a Record from the packed arguments
+                    let field_names: Vec<Symbol> =
+                        variant_ref.variant.fields.0.keys().copied().collect();
+
+                    let mut record = std::collections::BTreeMap::new();
+                    for (i, arg) in args.iter().enumerate() {
+                        if let Some(&field_name) = field_names.get(i) {
+                            let value = resolve_value(state, arg);
+                            // Only insert deterministic values (not Unknown)
+                            if !value.is_unknown() {
+                                record.insert(field_name, value);
+                            }
+                        }
+                    }
+
+                    state.reg_values.insert(r.name, Value::Record(record));
+                }
+                for r in lhs.iter().skip(1) {
+                    state.reg_aliases.insert(r.name, AliasSet::default());
+                    state.reg_values.insert(r.name, Value::Unknown);
+                }
+            }
+
+            // ── Unpack: destructure struct → alias each field to base.field + extract values
             DataOp::Unpack(struct_ref) => {
                 if let Some(base) = args.first() {
                     let base_aliases = resolve_trivial(state, base);
+                    let base_value = resolve_value(state, base);
                     let field_names: Vec<Symbol> =
                         struct_ref.struct_.fields.0.keys().copied().collect();
                     for (i, r) in lhs.iter().enumerate() {
                         if let Some(&fname) = field_names.get(i) {
+                            // Alias handling (unchanged)
                             let extended: AliasSet = base_aliases
                                 .iter()
                                 .map(|ap| {
@@ -565,10 +624,20 @@ impl WriteSet {
                                 })
                                 .collect();
                             state.reg_aliases.insert(r.name, extended);
+
+                            // Value handling: extract from Record if possible
+                            let field_value = if let Value::Record(ref map) = base_value {
+                                // If base is a Record and has this field, extract it
+                                map.get(&fname).cloned().unwrap_or(Value::Unknown)
+                            } else {
+                                // Otherwise return Unknown (could be Env, Constant, etc.)
+                                Value::Unknown
+                            };
+                            state.reg_values.insert(r.name, field_value);
                         } else {
                             state.reg_aliases.insert(r.name, AliasSet::default());
+                            state.reg_values.insert(r.name, Value::Unknown);
                         }
-                        state.reg_values.insert(r.name, Value::Unknown);
                     }
                 } else {
                     for r in lhs {
@@ -578,10 +647,36 @@ impl WriteSet {
                 }
             }
 
-            // ── UnpackVariant*: destructures → fresh values
-            DataOp::UnpackVariant(_)
-            | DataOp::UnpackVariantImmRef(_)
-            | DataOp::UnpackVariantMutRef(_) => {
+            // ── UnpackVariant*: destructures → extract from Record if possible
+            DataOp::UnpackVariant(variant_ref) => {
+                if let Some(base) = args.first() {
+                    let base_value = resolve_value(state, base);
+                    let field_names: Vec<Symbol> =
+                        variant_ref.variant.fields.0.keys().copied().collect();
+                    for (i, r) in lhs.iter().enumerate() {
+                        if let Some(&fname) = field_names.get(i) {
+                            // Extract value from Record if base is a Record
+                            let field_value = if let Value::Record(ref map) = base_value {
+                                map.get(&fname).cloned().unwrap_or(Value::Unknown)
+                            } else {
+                                Value::Unknown
+                            };
+                            state.reg_values.insert(r.name, field_value);
+                        } else {
+                            state.reg_values.insert(r.name, Value::Unknown);
+                        }
+                        state.reg_aliases.insert(r.name, AliasSet::default());
+                    }
+                } else {
+                    for r in lhs {
+                        state.reg_aliases.insert(r.name, AliasSet::default());
+                        state.reg_values.insert(r.name, Value::Unknown);
+                    }
+                }
+            }
+
+            // ── UnpackVariant*Ref: conservative (no Record tracking for refs)
+            DataOp::UnpackVariantImmRef(_) | DataOp::UnpackVariantMutRef(_) => {
                 for r in lhs {
                     state.reg_aliases.insert(r.name, AliasSet::default());
                     state.reg_values.insert(r.name, Value::Unknown);
