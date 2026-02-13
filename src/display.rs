@@ -59,6 +59,17 @@ fn format_value_pretty(value: &Value) -> String {
         Value::Constant(c) => format!("{}", c),
         Value::Env(path) => format!("Env({})", format_path_pretty(path)),
         Value::FreshUID(_) => "@UID".to_string(),
+        Value::Record(map) => {
+            if map.is_empty() {
+                "{}".to_string()
+            } else {
+                let fields: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, format_value_pretty(v)))
+                    .collect();
+                format!("{{{}}}", fields.join(", "))
+            }
+        }
         Value::Unknown => "_".to_string(),
     }
 }
