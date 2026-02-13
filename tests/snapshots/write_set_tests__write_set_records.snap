@@ -1,0 +1,89 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+records::branch_diff_field(p0: bool, p1: &mut Container)
+  writes:
+    p1.{_}
+
+records::branch_pack_vs_unknown(p0: bool, p1: &mut Container, p2: MyObj)
+  writes:
+    p1.{_}
+
+records::branch_same_f_use_g(p0: bool, p1: &mut Container)
+  writes:
+    p1.{_}
+
+records::branch_same_field(p0: bool, p1: &mut Container)
+  writes:
+    p1.{7}
+
+records::nested_mutate_inner(p0: &mut Container)
+  writes:
+    p0.{5}
+
+records::nested_struct_const(p0: &mut Container)
+  writes:
+    p0.{5}
+
+records::pack_const_then_share(p0: &mut tx_context::TxContext)
+  writes:
+    p0
+  Shared:
+    Container (created)
+
+records::pack_const_then_transfer(p0: &mut tx_context::TxContext)
+  writes:
+    p0
+  Owned:
+    Container (created)
+
+records::pack_const_to_df(p0: &mut Container)
+  writes:
+    p0.{7}
+
+records::pack_immediate_const(p0: &mut Container)
+  writes:
+    p0.{123}
+
+records::pack_local_const(p0: &mut Container)
+  writes:
+    p0.{88}
+
+records::pack_multi_const_to_df(p0: &mut Container)
+  writes:
+    p0.{42}
+
+records::pack_mutate_both(p0: &mut Container)
+  writes:
+    p0.{1}
+    p0.{2}
+
+records::pack_mutate_read(p0: &mut Container)
+  writes:
+    p0.{7}
+
+records::pack_param_and_const(p0: u64, p1: &mut Container)
+  writes:
+    p1.{7}
+
+records::pack_param_use_param(p0: u64, p1: &mut Container)
+  writes:
+    p1.{Env(p0)}
+
+records::pack_then_borrow_field(p0: &mut Container)
+  writes:
+    p0.{33}
+
+records::pack_then_read_field(p0: &mut Container)
+  writes:
+    p0.{77}
+
+records::unpack_both_fields_to_df(p0: &mut Container)
+  writes:
+    p0.{5}
+    p0.{10}
+
+records::unpack_const_to_df(p0: &mut Container)
+  writes:
+    p0.{7}

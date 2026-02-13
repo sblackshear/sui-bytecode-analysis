@@ -1,0 +1,49 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+enum_records::enum_branch_diff_value(p0: bool, p1: &mut Container)
+  writes:
+    p1.{_}
+
+enum_records::enum_branch_diff_variant(p0: bool, p1: &mut Container)
+  writes:
+    p1.{_}
+
+enum_records::enum_branch_same_value(p0: bool, p1: &mut Container)
+  writes:
+    p1.{5}
+
+enum_records::enum_const_and_param(p0: u64, p1: &mut Container)
+  writes:
+    p1.{7}
+
+enum_records::enum_const_to_df(p0: &mut Container)
+  writes:
+    p0.{10}
+
+enum_records::enum_multi_match(p0: bool, p1: &mut Container)
+  writes:
+    p1.{_}
+
+enum_records::enum_mutate_field(p0: &mut Container)
+  writes:
+    p0.{10}
+
+enum_records::enum_param_field(p0: u64, p1: &mut Container)
+  writes:
+    p1.{Env(p0)}
+
+enum_records::enum_pending_const(p0: &mut Container)
+  writes:
+    p0.{30}
+
+enum_records::enum_unit_variant
+
+enum_records::generic_enum_const(p0: &mut Container)
+  writes:
+    p0.{42}
+
+enum_records::generic_enum_err(p0: &mut Container)
+  writes:
+    p0.{404}

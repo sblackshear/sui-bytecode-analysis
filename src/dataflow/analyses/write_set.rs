@@ -469,10 +469,14 @@ impl WriteSet {
             // In Move, `*ref` produces a deep copy of the referent.
             // The resulting value is independent — mutations to the
             // copy are NOT writes to the original.
+            // However, if the reference has a known value (e.g., from BorrowField
+            // of a Record), we should copy that value.
             DataOp::ReadRef => {
-                if let Some(r) = lhs.first() {
+                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
+                    let base_value = resolve_value(state, base);
                     state.reg_aliases.insert(r.name, AliasSet::default());
-                    state.reg_values.insert(r.name, Value::Unknown);
+                    // Copy the value from the reference (for Record field reads)
+                    state.reg_values.insert(r.name, base_value);
                 }
             }
 
