@@ -4,7 +4,7 @@
 //! Structural and textual diffing of two Move bytecode package versions.
 
 use anyhow::{Context, Result};
-use move_binary_format::file_format::CompiledModule;
+use move_binary_format::file_format::{Bytecode, CompiledModule};
 use move_model_2::{
     compiled_model,
     model::ModelConfig,
@@ -28,6 +28,7 @@ pub struct ModuleDiff {
     pub types_removed: Vec<String>,
     pub functions_added: Vec<String>,
     pub functions_removed: Vec<String>,
+    pub functions_disabled: Vec<String>,
     pub functions_changed: Vec<FunctionChanged>,
 }
 
@@ -115,6 +116,12 @@ pub fn diff_packages(
             .map(|s| s.as_str())
             .collect();
 
+        // Find the after CompiledModule for abort-only detection.
+        let after_compiled = after_modules
+            .iter()
+            .find(|m| m.self_id().name().as_str() == module_name);
+
+        let mut functions_disabled = Vec::new();
         let mut functions_changed = Vec::new();
         for func_name in &common_fns {
             let changed = check_function_changed(
@@ -126,13 +133,19 @@ pub fn diff_packages(
             if !changed {
                 continue;
             }
-            let before_text = render_single_function(&before_decompiled, module_name, func_name);
-            let after_text = render_single_function(&after_decompiled, module_name, func_name);
-            functions_changed.push(FunctionChanged {
-                name: func_name.to_string(),
-                before_text,
-                after_text,
-            });
+            // Check if the new version is abort-only (function was "disabled").
+            if after_compiled.is_some_and(|m| is_abort_only(m, func_name)) {
+                functions_disabled.push(func_name.to_string());
+            } else {
+                let before_text =
+                    render_single_function(&before_decompiled, module_name, func_name);
+                let after_text = render_single_function(&after_decompiled, module_name, func_name);
+                functions_changed.push(FunctionChanged {
+                    name: func_name.to_string(),
+                    before_text,
+                    after_text,
+                });
+            }
         }
 
         // Only record the module diff if there is something to report.
@@ -140,6 +153,7 @@ pub fn diff_packages(
             || !types_removed.is_empty()
             || !functions_added.is_empty()
             || !functions_removed.is_empty()
+            || !functions_disabled.is_empty()
             || !functions_changed.is_empty()
         {
             module_diffs.insert(
@@ -149,6 +163,7 @@ pub fn diff_packages(
                     types_removed,
                     functions_added,
                     functions_removed,
+                    functions_disabled,
                     functions_changed,
                 },
             );
@@ -202,6 +217,43 @@ impl ModuleIndex {
         }
         ModuleIndex { modules: map }
     }
+}
+
+/// Check whether a function in a compiled module is "abort-only": a straight-line
+/// sequence of instructions ending in `Abort` with no `Ret` and no branches.
+/// Such functions are effectively disabled stubs.
+fn is_abort_only(module: &CompiledModule, func_name: &str) -> bool {
+    let Some(fdef) = module.function_defs.iter().find(|fdef| {
+        let handle = module.function_handle_at(fdef.function);
+        module.identifier_at(handle.name).as_str() == func_name
+    }) else {
+        return false;
+    };
+    let Some(code_unit) = &fdef.code else {
+        return false;
+    };
+    let code = &code_unit.code;
+    if code.is_empty() {
+        return false;
+    }
+    // Must end with Abort.
+    if !matches!(code.last(), Some(Bytecode::Abort)) {
+        return false;
+    }
+    // Must have no Ret (every path aborts).
+    if code.iter().any(|bc| matches!(bc, Bytecode::Ret)) {
+        return false;
+    }
+    // Must have no branches (straight-line code only).
+    if code.iter().any(|bc| {
+        matches!(
+            bc,
+            Bytecode::BrTrue(_) | Bytecode::BrFalse(_) | Bytecode::Branch(_)
+        )
+    }) {
+        return false;
+    }
+    true
 }
 
 fn build_model(modules: &[CompiledModule]) -> compiled_model::Model {
@@ -408,6 +460,12 @@ impl PackageDiff {
                     println!("    - {f}");
                 }
             }
+            if !diff.functions_disabled.is_empty() {
+                println!("  Functions disabled:");
+                for f in &diff.functions_disabled {
+                    println!("    - {f}");
+                }
+            }
             for fc in &diff.functions_changed {
                 println!("  Function changed: {}", fc.name);
                 let diff_text = unified_diff(&fc.before_text, &fc.after_text);
@@ -420,6 +478,7 @@ impl PackageDiff {
                 && diff.types_removed.is_empty()
                 && diff.functions_added.is_empty()
                 && diff.functions_removed.is_empty()
+                && diff.functions_disabled.is_empty()
                 && diff.functions_changed.is_empty()
             {
                 println!("  (no changes)");
