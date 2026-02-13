@@ -271,25 +271,19 @@ fn run_summarize_upgrades(before: ObjectID, after: ObjectID, network: CliNetwork
         .build()?;
     let sui_network: graphql::SuiNetwork = network.into();
 
-    // Check lineage: fetch all versions from one package and verify the other appears.
+    // Check lineage: fetch all versions and verify both packages appear.
     println!("Checking package lineage...");
-    let mut versions =
+    let versions =
         graphql::fetch_all_package_versions(&client, sui_network, &before_str, 50, None)?;
 
     let before_found = versions.iter().any(|v| v.address == before_str);
     let after_found = versions.iter().any(|v| v.address == after_str);
 
     if !before_found || !after_found {
-        // Try from the other direction.
-        versions = graphql::fetch_all_package_versions(&client, sui_network, &after_str, 50, None)?;
-        let before_found2 = versions.iter().any(|v| v.address == before_str);
-        let after_found2 = versions.iter().any(|v| v.address == after_str);
-        if !before_found2 || !after_found2 {
-            anyhow::bail!(
-                "packages {before} and {after} do not appear to be \
-                 part of the same upgrade lineage"
-            );
-        }
+        anyhow::bail!(
+            "packages {before} and {after} do not appear to be \
+             part of the same upgrade lineage"
+        );
     }
 
     // Verify version ordering: before must be an older version than after.
