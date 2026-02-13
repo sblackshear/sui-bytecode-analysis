@@ -71,7 +71,11 @@ fn format_module(
                     }
                     let (_, num_params) =
                         display::resolve_params(compiled_module, fname.as_str(), module_name);
-                    let summary = write_set::analyze(func, num_params);
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: pkg.address,
+                        name: *mname,
+                    };
+                    let summary = write_set::analyze(func, num_params, module_id, *fname);
                     let text = display::format_summary_pretty(
                         &summary,
                         module_name,

@@ -58,6 +58,7 @@ fn format_value_pretty(value: &Value) -> String {
     match value {
         Value::Constant(c) => format!("{}", c),
         Value::Env(path) => format!("Env({})", format_path_pretty(path)),
+        Value::FreshUID(_) => "@UID".to_string(),
         Value::Unknown => "_".to_string(),
     }
 }

@@ -46,18 +46,19 @@ Widening only applies to value-carrying offset kinds (`VectorIndex`, `DynamicFie
 
 ## Value Domain
 
-The **value domain** (`Value`) tracks what is known about a register or variable at a program point. It has three variants forming a flat lattice with `Unknown` at the top:
+The **value domain** (`Value`) tracks what is known about a register or variable at a program point. It has four variants forming a flat lattice with `Unknown` at the top:
 
 ```
-    Unknown          (top — nothing known)
-    /     \
-Constant   Env       (precise — deterministic per execution)
+          Unknown              (top — nothing known)
+        /    |    \
+Constant    Env    FreshUID    (precise — deterministic per execution)
 ```
 
 - **`Constant(c)`** — the value is a compile-time literal. `Constant` covers `Bool`, `Num` (u8–u128), `U256`, and `Address`.
 - **`Env(AccessPath)`** — the value equals whatever was at the given access path at function entry. For example, if parameter `p1` is used as a vector index without reassignment, it is tracked as `Env(Formal(1))`. This is deterministic per call: each invocation sees one concrete value, so strong updates remain sound.
+- **`FreshUID(BytecodeLoc)`** — a fresh UID created by `object::new()` at a specific globally-unique bytecode location (module + function + block label + instruction index). Uses allocation-site abstraction: each `object::new()` call site produces a distinct abstract value, preventing false aliasing between UIDs from different call sites. Displayed as `@UID`.
 - **`Unknown`** — nothing is known; the value could be anything.
 
-**Join** follows standard lattice rules: same values are unchanged, `Unknown` absorbs everything, and any mismatch (different constants, different env paths, or cross-kind) widens to `Unknown`.
+**Join** follows standard lattice rules: same values are unchanged, `Unknown` absorbs everything, and any mismatch (different constants, different env paths, different UIDs, or cross-kind) widens to `Unknown`.
 
 The key insight behind `Env` is that many Move functions pass parameters directly as keys or indices. Without `Env`, these would immediately widen to `Unknown`, forcing imprecise wildcard offsets (e.g., `Formal(0)[_]`). With `Env`, the analysis produces `Formal(0)[Env(Formal(1))]` — still parametric but deterministic, preserving strong updates and precise field tracking in the trie.

@@ -314,7 +314,11 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
                     .get(&(module_name.to_string(), func_name.to_string()))
                     .copied()
                     .unwrap_or(0);
-                let _write_set_result = write_set::analyze(func, num_params);
+                let module_id = move_binary_format::normalized::ModuleId {
+                    address: package.address,
+                    name: *module_name,
+                };
+                let _write_set_result = write_set::analyze(func, num_params, module_id, *func_name);
             }
         }
     }
