@@ -20,6 +20,7 @@ use move_core_types::account_address::AccountAddress;
 use move_core_types::runtime_value::MoveValue;
 use move_stackless_bytecode_2::ast::Label;
 use move_symbol_pool::Symbol;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// A compile-time constant value.
@@ -50,7 +51,7 @@ pub struct BytecodeLoc {
 }
 
 /// Abstract value: a known constant, an environment-captured value, a fresh
-/// UID, or unknown.
+/// UID, a record of field values, or unknown.
 ///
 /// `Env(AccessPath)` represents "the value at this access path as it existed at
 /// function entry." This is deterministic per call — if a parameter is used as
@@ -61,11 +62,18 @@ pub struct BytecodeLoc {
 /// `FreshUID(BytecodeLoc)` represents a fresh UID created by `object::new()` at
 /// a specific allocation site. Each call site produces a distinct abstract value,
 /// preventing false aliasing between UIDs from different `object::new()` calls.
+///
+/// `Record(BTreeMap<Symbol, Value>)` represents a structured value (struct or
+/// enum variant) with statically known field values. Records track a subset of
+/// fields — only those with deterministic values. **INVARIANT**: Records MUST
+/// NEVER contain `Unknown` values; if a field becomes unknown, it should be
+/// removed from the map. This prevents redundancy and saves space.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Constant(Constant),
     Env(AccessPath),
     FreshUID(BytecodeLoc),
+    Record(BTreeMap<Symbol, Value>),
     Unknown,
 }
 
@@ -156,6 +164,82 @@ impl Value {
     pub fn is_deterministic(&self) -> bool {
         !self.is_unknown()
     }
+
+    /// Return `true` if this value is a record.
+    pub fn is_record(&self) -> bool {
+        matches!(self, Value::Record(_))
+    }
+
+    /// Create an empty record.
+    pub fn empty_record() -> Self {
+        Value::Record(BTreeMap::new())
+    }
+
+    /// Create a record with a single field.
+    ///
+    /// **PANICS** if `value` is `Unknown` — this violates the Record invariant.
+    pub fn record_with_field(field: Symbol, value: Value) -> Self {
+        assert!(
+            !value.is_unknown(),
+            "Cannot create Record with Unknown value for field {:?}",
+            field
+        );
+        let mut map = BTreeMap::new();
+        map.insert(field, value);
+        Value::Record(map)
+    }
+
+    /// Get a reference to the record map if this is a Record, otherwise `None`.
+    pub fn as_record(&self) -> Option<&BTreeMap<Symbol, Value>> {
+        match self {
+            Value::Record(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    /// Get a mutable reference to the record map if this is a Record, otherwise `None`.
+    pub fn as_record_mut(&mut self) -> Option<&mut BTreeMap<Symbol, Value>> {
+        match self {
+            Value::Record(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    /// Get the value of a field in a record, or `None` if not a record or field not present.
+    pub fn record_get_field(&self, field: Symbol) -> Option<&Value> {
+        self.as_record().and_then(|map| map.get(&field))
+    }
+
+    /// Insert a field into a record.
+    ///
+    /// **PANICS** if:
+    /// - `self` is not a `Record`
+    /// - `value` is `Unknown` (violates Record invariant)
+    pub fn record_insert_field(&mut self, field: Symbol, value: Value) {
+        assert!(
+            !value.is_unknown(),
+            "Cannot insert Unknown value into Record for field {:?}. \
+             Records must only contain deterministic values (Constant, Env, FreshUID, or Record).",
+            field
+        );
+        match self {
+            Value::Record(map) => {
+                map.insert(field, value);
+            }
+            _ => panic!("Cannot insert field into non-Record value"),
+        }
+    }
+
+    /// Remove a field from a record.
+    ///
+    /// Returns `true` if the field was present, `false` otherwise.
+    /// **PANICS** if `self` is not a `Record`.
+    pub fn record_remove_field(&mut self, field: Symbol) -> bool {
+        match self {
+            Value::Record(map) => map.remove(&field).is_some(),
+            _ => panic!("Cannot remove field from non-Record value"),
+        }
+    }
 }
 
 impl AbstractDomain for Value {
@@ -169,6 +253,33 @@ impl AbstractDomain for Value {
             (Value::Env(a), Value::Env(b)) if a == b => JoinResult::Unchanged,
             // Same fresh UID — no change.
             (Value::FreshUID(a), Value::FreshUID(b)) if a == b => JoinResult::Unchanged,
+            // Record ⊔ Record: keep only fields with matching values.
+            // Fields with different values are dropped (not widened to Unknown,
+            // which would violate the Record invariant).
+            (Value::Record(map1), Value::Record(map2)) => {
+                let mut result = BTreeMap::new();
+                // Iterate over fields in both records
+                for (field, val1) in map1.iter() {
+                    if let Some(val2) = map2.get(field) {
+                        // Field exists in both records - try to join the values
+                        let mut joined = val1.clone();
+                        if joined.join(val2) == JoinResult::Unchanged {
+                            // Values are the same - keep the field
+                            result.insert(*field, joined);
+                        }
+                        // If values differ, don't insert (drop the field)
+                    }
+                    // If field only in left, don't insert (not on right path)
+                }
+                // Check if result is unchanged from map1
+                if result.len() == map1.len() && result.iter().all(|(k, v)| map1.get(k) == Some(v))
+                {
+                    JoinResult::Unchanged
+                } else {
+                    *self = Value::Record(result);
+                    JoinResult::Changed
+                }
+            }
             // Different values or cross-kind — widen.
             _ => {
                 *self = Value::Unknown;
@@ -202,6 +313,18 @@ impl fmt::Display for Value {
             Value::Constant(c) => write!(f, "{}", c),
             Value::Env(ap) => write!(f, "Env({})", ap),
             Value::FreshUID(_) => f.write_str("@UID"),
+            Value::Record(map) => {
+                f.write_str("{")?;
+                let mut first = true;
+                for (field, value) in map {
+                    if !first {
+                        f.write_str(", ")?;
+                    }
+                    first = false;
+                    write!(f, "{}: {}", field, value)?;
+                }
+                f.write_str("}")
+            }
             Value::Unknown => f.write_str("_"),
         }
     }
@@ -616,5 +739,247 @@ mod tests {
         assert!(!uid.is_constant());
         assert!(!uid.is_unknown());
         assert!(uid.is_deterministic());
+    }
+
+    // ─── Record tests ────────────────────────────────────────────────
+
+    #[test]
+    fn test_empty_record() {
+        let record = Value::empty_record();
+        assert!(record.is_record());
+        assert!(!record.is_unknown());
+        assert!(record.is_deterministic());
+        assert_eq!(record.as_record().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_record_with_field() {
+        let field = Symbol::from("x");
+        let value = Value::Constant(Constant::Num(42));
+        let record = Value::record_with_field(field, value.clone());
+
+        assert!(record.is_record());
+        let map = record.as_record().unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&field), Some(&value));
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot create Record with Unknown value")]
+    fn test_record_with_field_rejects_unknown() {
+        let field = Symbol::from("x");
+        Value::record_with_field(field, Value::Unknown);
+    }
+
+    #[test]
+    fn test_record_get_field() {
+        let field_x = Symbol::from("x");
+        let field_y = Symbol::from("y");
+        let mut record = Value::empty_record();
+        record.record_insert_field(field_x, Value::Constant(Constant::Num(10)));
+        record.record_insert_field(field_y, Value::Constant(Constant::Num(20)));
+
+        assert_eq!(
+            record.record_get_field(field_x),
+            Some(&Value::Constant(Constant::Num(10)))
+        );
+        assert_eq!(
+            record.record_get_field(field_y),
+            Some(&Value::Constant(Constant::Num(20)))
+        );
+        assert_eq!(record.record_get_field(Symbol::from("z")), None);
+    }
+
+    #[test]
+    fn test_record_insert_field() {
+        let mut record = Value::empty_record();
+        let field = Symbol::from("x");
+        let value = Value::Constant(Constant::Num(5));
+
+        record.record_insert_field(field, value.clone());
+        assert_eq!(record.record_get_field(field), Some(&value));
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot insert Unknown value into Record")]
+    fn test_record_insert_field_rejects_unknown() {
+        let mut record = Value::empty_record();
+        record.record_insert_field(Symbol::from("x"), Value::Unknown);
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot insert field into non-Record")]
+    fn test_record_insert_field_panics_on_non_record() {
+        let mut value = Value::Unknown;
+        value.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(1)));
+    }
+
+    #[test]
+    fn test_record_remove_field() {
+        let mut record = Value::empty_record();
+        let field = Symbol::from("x");
+        record.record_insert_field(field, Value::Constant(Constant::Num(5)));
+
+        assert!(record.record_remove_field(field));
+        assert_eq!(record.record_get_field(field), None);
+        assert!(!record.record_remove_field(field)); // Already removed
+    }
+
+    #[test]
+    fn test_record_display_empty() {
+        let record = Value::empty_record();
+        assert_eq!(format!("{}", record), "{}");
+    }
+
+    #[test]
+    fn test_record_display_single_field() {
+        let record =
+            Value::record_with_field(Symbol::from("x"), Value::Constant(Constant::Num(42)));
+        assert_eq!(format!("{}", record), "{x: 42}");
+    }
+
+    #[test]
+    fn test_record_display_multiple_fields() {
+        let mut record = Value::empty_record();
+        record.record_insert_field(Symbol::from("a"), Value::Constant(Constant::Num(1)));
+        record.record_insert_field(Symbol::from("b"), Value::Constant(Constant::Bool(true)));
+        let display = format!("{}", record);
+        // BTreeMap maintains sorted order by key
+        assert!(display.contains("a: 1"));
+        assert!(display.contains("b: true"));
+    }
+
+    #[test]
+    fn test_record_join_same() {
+        let mut r1 = Value::empty_record();
+        r1.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        r1.record_insert_field(Symbol::from("y"), Value::Constant(Constant::Num(10)));
+
+        let mut r2 = Value::empty_record();
+        r2.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        r2.record_insert_field(Symbol::from("y"), Value::Constant(Constant::Num(10)));
+
+        let original = r1.clone();
+        assert_eq!(r1.join(&r2), JoinResult::Unchanged);
+        assert_eq!(r1, original);
+    }
+
+    #[test]
+    fn test_record_join_different_field_values() {
+        let mut r1 = Value::empty_record();
+        r1.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        r1.record_insert_field(Symbol::from("y"), Value::Constant(Constant::Num(10)));
+
+        let mut r2 = Value::empty_record();
+        r2.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        r2.record_insert_field(Symbol::from("y"), Value::Constant(Constant::Num(20))); // Different!
+
+        assert_eq!(r1.join(&r2), JoinResult::Changed);
+        // Result should keep x (same value) but drop y (different values)
+        let expected =
+            Value::record_with_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        assert_eq!(r1, expected);
+    }
+
+    #[test]
+    fn test_record_join_partial_overlap() {
+        let mut r1 = Value::empty_record();
+        r1.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        r1.record_insert_field(Symbol::from("y"), Value::Constant(Constant::Num(10)));
+
+        let mut r2 = Value::empty_record();
+        r2.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        r2.record_insert_field(Symbol::from("z"), Value::Constant(Constant::Num(30)));
+
+        assert_eq!(r1.join(&r2), JoinResult::Changed);
+        // Only x is common and has same value
+        let expected =
+            Value::record_with_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+        assert_eq!(r1, expected);
+    }
+
+    #[test]
+    fn test_record_join_no_common_fields() {
+        let mut r1 = Value::empty_record();
+        r1.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+
+        let mut r2 = Value::empty_record();
+        r2.record_insert_field(Symbol::from("y"), Value::Constant(Constant::Num(10)));
+
+        assert_eq!(r1.join(&r2), JoinResult::Changed);
+        // No common fields -> empty record
+        assert_eq!(r1, Value::empty_record());
+    }
+
+    #[test]
+    fn test_record_join_with_unknown() {
+        let mut r = Value::empty_record();
+        r.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+
+        let unknown = Value::Unknown;
+        assert_eq!(r.join(&unknown), JoinResult::Changed);
+        assert_eq!(r, Value::Unknown);
+    }
+
+    #[test]
+    fn test_unknown_absorbs_record() {
+        let mut unknown = Value::Unknown;
+        let mut r = Value::empty_record();
+        r.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+
+        assert_eq!(unknown.join(&r), JoinResult::Unchanged);
+        assert_eq!(unknown, Value::Unknown);
+    }
+
+    #[test]
+    fn test_record_join_with_constant() {
+        let mut r = Value::empty_record();
+        r.record_insert_field(Symbol::from("x"), Value::Constant(Constant::Num(5)));
+
+        let c = Value::Constant(Constant::Num(10));
+        assert_eq!(r.join(&c), JoinResult::Changed);
+        assert_eq!(r, Value::Unknown);
+    }
+
+    #[test]
+    fn test_record_ordering() {
+        use crate::access_path::{AccessPath, Root};
+        let c = Value::Constant(Constant::Num(0));
+        let e = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let uid = Value::FreshUID(test_bytecode_loc(0, 1));
+        let rec = Value::empty_record();
+        let u = Value::Unknown;
+
+        // Constant < Env < FreshUID < Record < Unknown
+        assert!(c < e);
+        assert!(e < uid);
+        assert!(uid < rec);
+        assert!(rec < u);
+    }
+
+    #[test]
+    fn test_record_with_env_value() {
+        use crate::access_path::{AccessPath, Root};
+        let env = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let record = Value::record_with_field(Symbol::from("x"), env.clone());
+
+        assert_eq!(record.record_get_field(Symbol::from("x")), Some(&env));
+    }
+
+    #[test]
+    fn test_record_with_nested_record() {
+        let inner = Value::record_with_field(Symbol::from("a"), Value::Constant(Constant::Num(1)));
+        let outer = Value::record_with_field(Symbol::from("inner"), inner.clone());
+
+        assert_eq!(outer.record_get_field(Symbol::from("inner")), Some(&inner));
+    }
+
+    #[test]
+    fn test_record_predicates() {
+        let record = Value::empty_record();
+        assert!(!record.is_constant());
+        assert!(!record.is_unknown());
+        assert!(record.is_record());
+        assert!(record.is_deterministic());
     }
 }
