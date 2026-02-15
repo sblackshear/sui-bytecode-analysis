@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
     BytecodeTestRunner, StubGenerator, call_graph::CallGraph, corpus,
-    dataflow::analyses::write_set, dependency, display, entrypoints, graphql, native_models,
-    object_metadata, package_diff,
+    dataflow::analyses::write_set, dependency, display, entrypoints, graphql, object_metadata,
+    package_diff,
 };
 use sui_types::base_types::ObjectID;
 
@@ -73,19 +73,9 @@ enum Commands {
         #[arg(long)]
         all_functions: bool,
 
-        /// Use intraprocedural analysis (default is interprocedural)
+        /// Use interprocedural analysis for precise cross-function summaries
         #[arg(long)]
-        intraprocedural: bool,
-
-        /// Root directory of the sui-packages corpus for dependency resolution.
-        /// When provided, transitive dependencies are resolved before analysis.
-        #[arg(long)]
-        corpus_root: Option<PathBuf>,
-
-        /// Dataset within corpus-root (default: mainnet_most_used).
-        /// Only used when --corpus-root is provided.
-        #[arg(long, default_value = "mainnet_most_used")]
-        dataset: String,
+        interprocedural: bool,
     },
 
     /// Compare two versions of a package and show what changed
@@ -141,13 +131,7 @@ impl From<CliNetwork> for graphql::SuiNetwork {
 }
 
 /// Run the SummarizePackage command.
-fn run_summarize_package(
-    path: PathBuf,
-    all_functions: bool,
-    interprocedural: bool,
-    corpus_root: Option<PathBuf>,
-    dataset: String,
-) -> Result<()> {
+fn run_summarize_package(path: PathBuf, all_functions: bool, interprocedural: bool) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
     if !bytecode_dir.exists() {
         anyhow::bail!("no bytecode_modules/ in {}", path.display());
@@ -212,30 +196,15 @@ fn run_summarize_package(
         }
     };
 
-    // Helper: find a compiled module by both address and name.
-    // Using name-only matching is incorrect when multiple framework packages
-    // define modules with the same name (e.g. std::address vs sui::address).
-    let all_compiled: Vec<&CompiledModule> = modules
-        .iter()
-        .chain(dependency::framework_modules())
-        .collect();
-    let find_compiled = |addr: &AccountAddress, module_name: &str| -> Option<&CompiledModule> {
-        all_compiled
-            .iter()
-            .find(|m: &&&CompiledModule| {
-                let self_handle = m.self_handle();
-                let m_addr = m.address_identifier_at(self_handle.address);
-                m_addr == addr && m.self_id().name().as_str() == module_name
-            })
-            .copied()
-    };
-
     // Build param counts for all functions (needed for both modes).
     let mut param_counts: std::collections::BTreeMap<(String, String), usize> =
         std::collections::BTreeMap::new();
     for package in &stackless.packages {
         for (module_name, module) in &package.modules {
-            let compiled_module = find_compiled(&package.address, module_name.as_str());
+            let compiled_module = modules
+                .iter()
+                .chain(dependency::framework_modules())
+                .find(|m| m.self_id().name().as_str() == module_name.as_str());
             if let Some(compiled_module) = compiled_module {
                 for (func_name, func) in &module.functions {
                     if func.basic_blocks.is_empty() {
@@ -256,8 +225,7 @@ fn run_summarize_package(
     // Run analysis (interprocedural or per-function).
     let summaries = if interprocedural {
         let call_graph = CallGraph::from_model(&model);
-        let native_summaries = native_models::build_native_summaries();
-        write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts, native_summaries)
+        write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts)
     } else {
         // Intraprocedural: analyze each function independently.
         let mut summaries = std::collections::BTreeMap::new();
@@ -541,10 +509,8 @@ fn main() -> Result<()> {
         Commands::SummarizePackage {
             path,
             all_functions,
-            intraprocedural,
-            corpus_root,
-            dataset,
-        } => run_summarize_package(path, all_functions, !intraprocedural, corpus_root, dataset),
+            interprocedural,
+        } => run_summarize_package(path, all_functions, interprocedural),
         Commands::SummarizeUpgrades {
             before,
             after,

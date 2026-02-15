@@ -53,9 +53,9 @@ struct Cli {
     #[arg(long)]
     filter: Option<String>,
 
-    /// Use intraprocedural write-set analysis (default is interprocedural)
+    /// Use interprocedural write-set analysis (omit for intraprocedural)
     #[arg(long)]
-    intraprocedural: bool,
+    interprocedural: bool,
 }
 
 // ── Call-graph serde types ──────────────────────────────────────────────────
@@ -327,13 +327,7 @@ fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<Dat
     // Write-set analysis: interprocedural or per-function.
     if interprocedural {
         let call_graph = CallGraph::from_model(&model);
-        let native_summaries = native_models::build_native_summaries();
-        let _summaries = write_set::analyze_interprocedural(
-            &stackless,
-            &call_graph,
-            &param_counts,
-            native_summaries,
-        );
+        let _summaries = write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts);
     } else {
         for package in &stackless.packages {
             for (module_name, module) in &package.modules {
@@ -436,7 +430,7 @@ fn main() -> Result<()> {
 
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
-    let interprocedural = !cli.intraprocedural;
+    let interprocedural = cli.interprocedural;
 
     packages.par_iter().for_each(|pkg| {
         let bytecode_dir = pkg.path.join("bytecode_modules");
