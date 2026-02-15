@@ -201,33 +201,31 @@ pub fn format_type_for_display(ty: &normalized::Type<Symbol>, current_module: &s
 
 /// Resolve function parameter types from a compiled module.
 ///
-/// Returns `(formatted_types, num_params)`. If the function or module is not
-/// found, returns `(vec![], 0)`.
+/// Returns `(formatted_types, num_params)`. Panics if the function is not
+/// found in the module.
 pub fn resolve_params(
-    compiled_module: Option<&CompiledModule>,
+    compiled_module: &CompiledModule,
     func_name: &str,
     module_name: &str,
 ) -> (Vec<String>, usize) {
-    let Some(mod_) = compiled_module else {
-        return (Vec::new(), 0);
-    };
-    mod_.function_defs()
+    compiled_module
+        .function_defs()
         .iter()
         .find_map(|func_def| {
-            let handle = mod_.function_handle_at(func_def.function);
-            if mod_.identifier_at(handle.name).as_str() == func_name {
-                let sig = mod_.signature_at(handle.parameters);
+            let handle = compiled_module.function_handle_at(func_def.function);
+            if compiled_module.identifier_at(handle.name).as_str() == func_name {
+                let sig = compiled_module.signature_at(handle.parameters);
                 let types: Vec<String> = sig
                     .0
                     .iter()
-                    .map(|token| format_signature_token(token, mod_, module_name))
+                    .map(|token| format_signature_token(token, compiled_module, module_name))
                     .collect();
                 Some((types, sig.0.len()))
             } else {
                 None
             }
         })
-        .unwrap_or_else(|| (Vec::new(), 0))
+        .unwrap_or_else(|| panic!("function {} not found in module {}", func_name, module_name))
 }
 
 // =============================================================================
@@ -247,7 +245,7 @@ pub fn format_summary_pretty(
     summary: &FunctionSummary,
     module_name: &str,
     func_name: &str,
-    compiled_module: Option<&CompiledModule>,
+    compiled_module: &CompiledModule,
 ) -> String {
     let mut out = String::new();
 

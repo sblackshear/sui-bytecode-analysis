@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::Result;
 use move_binary_format::{CompiledModule, file_format::Visibility};
-use move_model_2::{compiled_model::Model, model::ModelConfig, normalized::ModuleId};
+use move_model_2::normalized::ModuleId;
 use move_symbol_pool::Symbol;
 
 use crate::call_graph::{CallGraph, FunctionId};
@@ -91,11 +91,7 @@ pub fn compute_entrypoints(
 /// Builds the model and call graph internally, then returns entrypoints
 /// grouped by module.
 pub fn analyze(modules: &[CompiledModule]) -> Result<EntrypointMap> {
-    let address_map = BTreeMap::new();
-    let config = ModelConfig {
-        allow_missing_dependencies: true,
-    };
-    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+    let model = crate::dependency::build_model(modules);
     let call_graph = CallGraph::from_model(&model);
     let visibility = extract_visibility(modules);
     let entrypoints = compute_entrypoints(&visibility, &call_graph);

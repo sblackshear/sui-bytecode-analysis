@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use move_binary_format::CompiledModule;
+use move_core_types::account_address::AccountAddress;
 
 /// A discovered package directory in the corpus.
 pub struct PackageDir {
@@ -86,4 +87,14 @@ pub fn load_modules(bytecode_dir: &Path) -> Result<Vec<CompiledModule>> {
         modules.push(module);
     }
     Ok(modules)
+}
+
+/// Construct the corpus directory path for a given package address.
+///
+/// The corpus layout is `dataset_path/0x{first_2_hex}/{remaining_62_hex}/`.
+pub fn package_path(dataset_path: &Path, addr: &AccountAddress) -> PathBuf {
+    let hex = addr.to_canonical_string(false);
+    let prefix = &hex[..2];
+    let remaining = &hex[2..];
+    dataset_path.join(format!("0x{prefix}")).join(remaining)
 }

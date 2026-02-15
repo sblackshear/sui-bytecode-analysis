@@ -13,7 +13,6 @@ use anyhow::{Result, bail};
 use move_binary_format::CompiledModule;
 use move_binary_format::normalized as norm;
 use move_core_types::account_address::AccountAddress;
-use move_model_2::{compiled_model::Model, model::ModelConfig};
 use move_stackless_bytecode_2::ast::{DataOp, Instruction, LocalOp, RValue, RegId, Trivial};
 use move_symbol_pool::Symbol;
 
@@ -586,11 +585,7 @@ pub fn analyze(modules: &[CompiledModule]) -> Result<ObjectMetadataTable> {
     let lookup = build_lookup(&object_types);
 
     // Step 3: Build model, call graph, entrypoints.
-    let address_map = BTreeMap::new();
-    let config = ModelConfig {
-        allow_missing_dependencies: true,
-    };
-    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+    let model = crate::dependency::build_model(modules);
     let call_graph = CallGraph::from_model(&model);
     let visibility = entrypoints::extract_visibility(modules);
     let mut all_entrypoints = entrypoints::compute_entrypoints(&visibility, &call_graph);

@@ -14,14 +14,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use move_binary_format::CompiledModule;
-use move_model_2::{compiled_model::Model, model::ModelConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
     call_graph::CallGraph,
     corpus::{PackageDir, discover_packages, load_modules},
     dataflow::analyses::{liveness, reaching_defs, write_set},
-    entrypoints, object_metadata,
+    dependency, entrypoints, object_metadata,
 };
 
 #[derive(Parser)]
@@ -77,11 +76,7 @@ enum CallGraphResult {
 }
 
 fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, CallGraph)> {
-    let address_map = BTreeMap::new();
-    let config = ModelConfig {
-        allow_missing_dependencies: true,
-    };
-    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+    let model = dependency::build_model(modules);
 
     let mut module_graphs: Vec<ModuleCallGraph> = Vec::new();
     let mut package_id_str = None;
@@ -253,8 +248,9 @@ struct DataflowStats {
 
 fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
     // Build a map of (module_name, func_name) → num_params from compiled modules.
+    // Include framework modules so we have param counts for all functions in the model.
     let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for module in modules {
+    for module in modules.iter().chain(dependency::framework_modules()) {
         let self_id = module.self_id();
         let module_name = self_id.name().to_string();
         for func_def in module.function_defs() {
@@ -265,11 +261,7 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
         }
     }
 
-    let address_map = BTreeMap::new();
-    let config = ModelConfig {
-        allow_missing_dependencies: true,
-    };
-    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+    let model = dependency::build_model(modules);
 
     let stackless = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         move_stackless_bytecode_2::from_model(&model, false)
@@ -310,10 +302,11 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
                 let num_locals = reaching_defs::count_locals(func);
                 let _reaching_result = reaching_defs::analyze(func, num_locals);
 
-                let num_params = param_counts
+                let num_params = *param_counts
                     .get(&(module_name.to_string(), func_name.to_string()))
-                    .copied()
-                    .unwrap_or(0);
+                    .unwrap_or_else(|| {
+                        panic!("param count not found for {}::{}", module_name, func_name)
+                    });
                 let module_id = move_binary_format::normalized::ModuleId {
                     address: package.address,
                     name: *module_name,
