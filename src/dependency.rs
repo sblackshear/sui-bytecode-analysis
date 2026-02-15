@@ -56,7 +56,7 @@ pub fn build_model(modules: &[CompiledModule]) -> Model {
         }
     }
     let config = move_model_2::model::ModelConfig {
-        allow_missing_dependencies: false,
+        allow_missing_dependencies: true,
     };
     Model::from_compiled_with_config(config, &BTreeMap::new(), all)
 }
