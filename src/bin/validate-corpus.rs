@@ -50,6 +50,10 @@ struct Cli {
     /// Process only packages whose ID starts with this prefix (e.g., "0x00").
     #[arg(long)]
     filter: Option<String>,
+
+    /// Use interprocedural write-set analysis (omit for intraprocedural)
+    #[arg(long)]
+    interprocedural: bool,
 }
 
 // ── Call-graph serde types ──────────────────────────────────────────────────
@@ -246,7 +250,7 @@ struct DataflowStats {
     total_blocks: usize,
 }
 
-fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
+fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<DataflowStats> {
     // Build a map of (module_name, func_name) → num_params from compiled modules.
     // Include framework modules so we have param counts for all functions in the model.
     let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -285,10 +289,11 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
         total_blocks: 0,
     };
 
+    // Run liveness and reaching defs per-function, and gather stats.
     for package in &stackless.packages {
-        for (module_name, module) in &package.modules {
+        for (_module_name, module) in &package.modules {
             stats.modules += 1;
-            for (func_name, func) in &module.functions {
+            for (_func_name, func) in &module.functions {
                 stats.functions += 1;
 
                 if func.basic_blocks.is_empty() {
@@ -301,17 +306,33 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
 
                 let num_locals = reaching_defs::count_locals(func);
                 let _reaching_result = reaching_defs::analyze(func, num_locals);
+            }
+        }
+    }
 
-                let num_params = *param_counts
-                    .get(&(module_name.to_string(), func_name.to_string()))
-                    .unwrap_or_else(|| {
-                        panic!("param count not found for {}::{}", module_name, func_name)
-                    });
-                let module_id = move_binary_format::normalized::ModuleId {
-                    address: package.address,
-                    name: *module_name,
-                };
-                let _write_set_result = write_set::analyze(func, num_params, module_id, *func_name);
+    // Write-set analysis: interprocedural or per-function.
+    if interprocedural {
+        let call_graph = CallGraph::from_model(&model);
+        let _summaries = write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts);
+    } else {
+        for package in &stackless.packages {
+            for (module_name, module) in &package.modules {
+                for (func_name, func) in &module.functions {
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+                    let num_params = *param_counts
+                        .get(&(module_name.to_string(), func_name.to_string()))
+                        .unwrap_or_else(|| {
+                            panic!("param count not found for {}::{}", module_name, func_name)
+                        });
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: package.address,
+                        name: *module_name,
+                    };
+                    let _write_set_result =
+                        write_set::analyze(func, num_params, module_id, *func_name, None);
+                }
             }
         }
     }
@@ -393,6 +414,7 @@ fn main() -> Result<()> {
 
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
+    let interprocedural = cli.interprocedural;
 
     packages.par_iter().for_each(|pkg| {
         let bytecode_dir = pkg.path.join("bytecode_modules");
@@ -453,7 +475,7 @@ fn main() -> Result<()> {
 
         // Dataflow analysis.
         if run_dataflow_analysis {
-            match run_dataflow(&modules) {
+            match run_dataflow(&modules, interprocedural) {
                 Ok(stats) => {
                     df_pass.fetch_add(1, Ordering::Relaxed);
                     df_modules.fetch_add(stats.modules, Ordering::Relaxed);

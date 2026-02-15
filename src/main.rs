@@ -7,8 +7,9 @@ use move_core_types::account_address::AccountAddress;
 use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
-    BytecodeTestRunner, StubGenerator, corpus, dataflow::analyses::write_set, dependency, display,
-    entrypoints, graphql, object_metadata, package_diff,
+    BytecodeTestRunner, StubGenerator, call_graph::CallGraph, corpus,
+    dataflow::analyses::write_set, dependency, display, entrypoints, graphql, object_metadata,
+    package_diff,
 };
 use sui_types::base_types::ObjectID;
 
@@ -70,6 +71,10 @@ enum Commands {
         /// Show all functions including non-entrypoints
         #[arg(long)]
         all_functions: bool,
+
+        /// Use interprocedural analysis for precise cross-function summaries
+        #[arg(long)]
+        interprocedural: bool,
     },
 
     /// Compare two versions of a package and show what changed
@@ -125,7 +130,7 @@ impl From<CliNetwork> for graphql::SuiNetwork {
 }
 
 /// Run the SummarizePackage command.
-fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
+fn run_summarize_package(path: PathBuf, all_functions: bool, interprocedural: bool) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
     if !bytecode_dir.exists() {
         anyhow::bail!("no bytecode_modules/ in {}", path.display());
@@ -178,6 +183,62 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
         }
     };
 
+    // Build param counts for all functions (needed for both modes).
+    let mut param_counts: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    for package in &stackless.packages {
+        for (module_name, module) in &package.modules {
+            let compiled_module = modules
+                .iter()
+                .chain(dependency::framework_modules())
+                .find(|m| m.self_id().name().as_str() == module_name.as_str());
+            if let Some(compiled_module) = compiled_module {
+                for (func_name, func) in &module.functions {
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+                    let (_, num_params) = display::resolve_params(
+                        compiled_module,
+                        func_name.as_str(),
+                        module_name.as_str(),
+                    );
+                    param_counts
+                        .insert((module_name.to_string(), func_name.to_string()), num_params);
+                }
+            }
+        }
+    }
+
+    // Run analysis (interprocedural or per-function).
+    let summaries = if interprocedural {
+        let call_graph = CallGraph::from_model(&model);
+        write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts)
+    } else {
+        // Intraprocedural: analyze each function independently.
+        let mut summaries = std::collections::BTreeMap::new();
+        for package in &stackless.packages {
+            for (module_name, module) in &package.modules {
+                for (func_name, func) in &module.functions {
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+                    let num_params = param_counts
+                        .get(&(module_name.to_string(), func_name.to_string()))
+                        .copied()
+                        .unwrap_or(0);
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: package.address,
+                        name: *module_name,
+                    };
+                    let func_id = (module_id.clone(), *func_name);
+                    let summary = write_set::analyze(func, num_params, module_id, *func_name, None);
+                    summaries.insert(func_id, summary);
+                }
+            }
+        }
+        summaries
+    };
+
     println!("=== Entrypoints ===");
     for package in &stackless.packages {
         for (module_name, module) in &package.modules {
@@ -204,17 +265,16 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                     .find(|m| m.self_id().name().as_str() == module_name.as_str())
                     .unwrap_or_else(|| panic!("compiled module not found for {}", module_name));
 
-                let (_, num_params) = display::resolve_params(
-                    compiled_module,
-                    func_name.as_str(),
-                    module_name.as_str(),
-                );
-
                 let module_id = move_binary_format::normalized::ModuleId {
                     address: package.address,
                     name: *module_name,
                 };
-                let summary = write_set::analyze(func, num_params, module_id, *func_name);
+                let func_id = (module_id, *func_name);
+
+                let summary = match summaries.get(&func_id) {
+                    Some(s) => s,
+                    None => continue,
+                };
 
                 // Skip functions with no writes and no ownership flows (unless entrypoint or init)
                 if summary.writes.is_empty()
@@ -226,7 +286,7 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
                 }
 
                 let formatted = display::format_summary_pretty(
-                    &summary,
+                    summary,
                     module_name.as_str(),
                     func_name.as_str(),
                     compiled_module,
@@ -439,7 +499,8 @@ fn main() -> Result<()> {
         Commands::SummarizePackage {
             path,
             all_functions,
-        } => run_summarize_package(path, all_functions),
+            interprocedural,
+        } => run_summarize_package(path, all_functions, interprocedural),
         Commands::SummarizeUpgrades {
             before,
             after,

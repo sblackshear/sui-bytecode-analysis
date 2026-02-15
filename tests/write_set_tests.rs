@@ -10,13 +10,15 @@
 //! New `.move` files added to `tests/write_set_fixtures/sources/` are picked up
 //! automatically — no test code changes needed.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use move_binary_format::CompiledModule;
 use move_stackless_bytecode_2::ast;
 use move_symbol_pool::Symbol;
+use sui_bytecode_analysis::call_graph::{CallGraph, FunctionId};
 use sui_bytecode_analysis::dataflow::analyses::write_set;
-use sui_bytecode_analysis::display;
+use sui_bytecode_analysis::{dependency, display};
 use sui_move_build::BuildConfig;
 
 // ── Compilation helpers ─────────────────────────────────────────────────────
@@ -76,7 +78,7 @@ fn format_module(
                         address: pkg.address,
                         name: *mname,
                     };
-                    let summary = write_set::analyze(func, num_params, module_id, *fname);
+                    let summary = write_set::analyze(func, num_params, module_id, *fname, None);
                     let text = display::format_summary_pretty(
                         &summary,
                         module_name,
@@ -119,10 +121,89 @@ fn test_write_set_all_modules() {
     move_files.sort();
 
     for module_name in &move_files {
+        // Skip the interprocedural module from intraprocedural tests
+        if module_name == "interprocedural" {
+            continue;
+        }
         let output = format_module(&bytecode, &modules, module_name);
         if output.is_empty() {
             continue;
         }
         insta::assert_snapshot!(format!("write_set_{}", module_name), output);
+    }
+}
+
+/// Format functions using interprocedural analysis summaries.
+fn format_module_interprocedural(
+    bytecode: &ast::StacklessBytecode,
+    modules: &[CompiledModule],
+    module_name: &str,
+    summaries: &BTreeMap<FunctionId, write_set::FunctionSummary>,
+) -> String {
+    let compiled_module = modules
+        .iter()
+        .find(|m| m.self_id().name().as_str() == module_name)
+        .unwrap_or_else(|| panic!("compiled module not found for {}", module_name));
+
+    let mut out = String::new();
+    for pkg in &bytecode.packages {
+        for (mname, module) in &pkg.modules {
+            if mname.as_str() == module_name {
+                let mut func_names: Vec<&Symbol> = module.functions.keys().collect();
+                func_names.sort_by_key(|s| s.as_str());
+                for fname in func_names {
+                    let func = &module.functions[fname];
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: pkg.address,
+                        name: *mname,
+                    };
+                    let func_id = (module_id, *fname);
+                    if let Some(summary) = summaries.get(&func_id) {
+                        let text = display::format_summary_pretty(
+                            summary,
+                            module_name,
+                            fname.as_str(),
+                            compiled_module,
+                        );
+                        out.push_str(&text);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn test_write_set_interprocedural() {
+    let modules = compile_fixture();
+    let bytecode = to_stackless(modules.clone());
+
+    // Build model and call graph for interprocedural analysis.
+    let model = dependency::build_model(&modules);
+    let call_graph = CallGraph::from_model(&model);
+
+    // Build param counts from compiled modules (includes framework modules).
+    let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for module in modules.iter().chain(dependency::framework_modules()) {
+        let self_id = module.self_id();
+        let module_name = self_id.name().to_string();
+        for func_def in module.function_defs() {
+            let handle = module.function_handle_at(func_def.function);
+            let func_name = module.identifier_at(handle.name).to_string();
+            let sig = module.signature_at(handle.parameters);
+            param_counts.insert((module_name.clone(), func_name), sig.0.len());
+        }
+    }
+
+    let summaries = write_set::analyze_interprocedural(&bytecode, &call_graph, &param_counts);
+
+    let output = format_module_interprocedural(&bytecode, &modules, "interprocedural", &summaries);
+    if !output.is_empty() {
+        insta::assert_snapshot!("write_set_interprocedural", output);
     }
 }

@@ -1,0 +1,53 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+interprocedural::call_chained(p0: &mut Obj)
+  writes:
+    p0.value
+
+interprocedural::call_set_value(p0: &mut Obj)
+  writes:
+    p0.value
+
+interprocedural::delegate_transfer(p0: Obj, p1: address)
+  Owned:
+    Obj (from p0)
+
+interprocedural::double(p0: u64)
+
+interprocedural::identity(p0: Obj)
+
+interprocedural::quadruple(p0: u64)
+
+interprocedural::send_obj(p0: Obj, p1: address)
+  Owned:
+    Obj (from p0)
+
+interprocedural::set_quadruple(p0: &mut Obj, p1: u64)
+  writes:
+    p0.value
+
+interprocedural::set_value(p0: &mut Obj, p1: u64)
+  writes:
+    p0.value
+
+interprocedural::transfer_identity(p0: Obj, p1: address)
+  Owned:
+    Obj (from p0)
+
+interprocedural::unwrap(p0: Wrapper)
+
+interprocedural::unwrap_and_transfer(p0: Wrapper, p1: address)
+  Owned:
+    Obj (from p0.inner)
+
+interprocedural::wrap(p0: Obj, p1: &mut tx_context::TxContext)
+  writes:
+    p1
+
+interprocedural::wrap_and_transfer(p0: Obj, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p2
+  Owned:
+    Wrapper (created)

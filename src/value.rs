@@ -13,7 +13,7 @@
 //! field offsets: when an index/key is a known constant, we can use a precise
 //! offset (e.g. `v[2]` instead of `v[_]`) and enable strong updates.
 
-use crate::access_path::AccessPath;
+use crate::access_path::{AccessPath, Root};
 use crate::dataflow::domains::{AbstractDomain, JoinResult};
 use move_binary_format::normalized;
 use move_core_types::account_address::AccountAddress;
@@ -227,6 +227,61 @@ impl Value {
                 map.insert(field, value);
             }
             _ => panic!("Cannot insert field into non-Record value"),
+        }
+    }
+
+    /// Substitute formal parameters with actual argument values.
+    ///
+    /// Replaces `Env(Formal(i) + offsets)` with the value derived from
+    /// `arg_values[i]`:
+    /// - If `arg_values[i]` is `Env(arg_path)`, result is
+    ///   `Env(arg_path + offsets)` (path concatenation).
+    /// - Otherwise, if offsets is empty, result is `arg_values[i]` directly.
+    /// - Otherwise (non-Env with offsets), result is `Unknown`.
+    ///
+    /// `Record(fields)` is recursively substituted; fields that become
+    /// `Unknown` are dropped to maintain the Record invariant.
+    ///
+    /// `Constant`, `FreshUID`, `Unknown` pass through unchanged.
+    pub fn substitute(&self, arg_values: &[Value]) -> Value {
+        match self {
+            Value::Env(path) => {
+                if let Root::Formal(i) = path.root() {
+                    let idx = *i;
+                    if idx >= arg_values.len() {
+                        return Value::Unknown;
+                    }
+                    let offsets = path.offsets();
+                    if offsets.is_empty() {
+                        return arg_values[idx].clone();
+                    }
+                    // Concatenate: if arg_values[i] is Env(arg_path), result is Env(arg_path + offsets)
+                    if let Value::Env(arg_path) = &arg_values[idx] {
+                        let mut result_path = arg_path.clone();
+                        for offset in offsets {
+                            result_path.add_offset(offset.clone());
+                        }
+                        Value::Env(result_path)
+                    } else {
+                        // Non-Env with offsets → Unknown
+                        Value::Unknown
+                    }
+                } else {
+                    // Non-Formal Env → pass through
+                    self.clone()
+                }
+            }
+            Value::Record(map) => {
+                let mut result = BTreeMap::new();
+                for (field, val) in map {
+                    let substituted = val.substitute(arg_values);
+                    if !substituted.is_unknown() {
+                        result.insert(*field, substituted);
+                    }
+                }
+                Value::Record(result)
+            }
+            Value::Constant(_) | Value::FreshUID(_) | Value::Unknown => self.clone(),
         }
     }
 
