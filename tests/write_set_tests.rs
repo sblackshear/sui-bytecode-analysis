@@ -55,7 +55,8 @@ fn format_module(
 ) -> String {
     let compiled_module = modules
         .iter()
-        .find(|m| m.self_id().name().as_str() == module_name);
+        .find(|m| m.self_id().name().as_str() == module_name)
+        .unwrap_or_else(|| panic!("compiled module not found for {}", module_name));
 
     let mut out = String::new();
     for pkg in &bytecode.packages {

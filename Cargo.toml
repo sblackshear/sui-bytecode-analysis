@@ -30,6 +30,7 @@ anyhow = "1.0"
 # Sui infrastructure
 sui-move-build = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
 sui-types = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
+sui-framework = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }
 
 # Move infrastructure
 move-binary-format = { git = "https://github.com/MystenLabs/sui.git", rev = "ddd6267283e6fa1c50ca296be9e4cd4097e00e48" }

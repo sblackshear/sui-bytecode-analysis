@@ -4,13 +4,11 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use move_core_types::account_address::AccountAddress;
-use move_model_2::{compiled_model::Model, model::ModelConfig};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
-    BytecodeTestRunner, StubGenerator, corpus, dataflow::analyses::write_set, display, entrypoints,
-    graphql, object_metadata, package_diff,
+    BytecodeTestRunner, StubGenerator, corpus, dataflow::analyses::write_set, dependency, display,
+    entrypoints, graphql, object_metadata, package_diff,
 };
 use sui_types::base_types::ObjectID;
 
@@ -162,11 +160,7 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
         .collect();
 
     // Build the model for function signatures
-    let address_map = BTreeMap::new();
-    let config = ModelConfig {
-        allow_missing_dependencies: true,
-    };
-    let model = Model::from_compiled_with_config(config, &address_map, modules.to_vec());
+    let model = dependency::build_model(&modules);
 
     // Build stackless bytecode
     let stackless = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -206,7 +200,9 @@ fn run_summarize_package(path: PathBuf, all_functions: bool) -> Result<()> {
 
                 let compiled_module = modules
                     .iter()
-                    .find(|m| m.self_id().name().as_str() == module_name.as_str());
+                    .chain(dependency::framework_modules())
+                    .find(|m| m.self_id().name().as_str() == module_name.as_str())
+                    .unwrap_or_else(|| panic!("compiled module not found for {}", module_name));
 
                 let (_, num_params) = display::resolve_params(
                     compiled_module,

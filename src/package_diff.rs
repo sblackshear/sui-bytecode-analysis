@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use move_binary_format::file_format::{Bytecode, CompiledModule};
 use move_model_2::{
     compiled_model,
-    model::ModelConfig,
     source_kind::{SourceKind, WithoutSource},
 };
 use move_symbol_pool::Symbol;
@@ -257,10 +256,7 @@ fn is_abort_only(module: &CompiledModule, func_name: &str) -> bool {
 }
 
 fn build_model(modules: &[CompiledModule]) -> compiled_model::Model {
-    let config = ModelConfig {
-        allow_missing_dependencies: true,
-    };
-    compiled_model::Model::from_compiled_with_config(config, &BTreeMap::new(), modules.to_vec())
+    crate::dependency::build_model(modules)
 }
 
 fn decompile_model(
