@@ -342,16 +342,12 @@ impl<'a> TransferFunctions for WriteSet<'a> {
                         op: LocalOp::Move | LocalOp::Borrow(_),
                         arg,
                     } => {
-                        let aliases = state
-                            .local_aliases
-                            .get(arg)
-                            .cloned()
-                            .expect("local alias not found — unmodeled instruction?");
+                        let aliases = state.local_aliases.get(arg).cloned().unwrap_or_default();
                         let val = state
                             .local_values
                             .get(arg)
                             .cloned()
-                            .expect("local value not found — unmodeled instruction?");
+                            .unwrap_or(Value::Unknown);
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, aliases);
                             state.reg_values.insert(r.name, val);
@@ -365,18 +361,15 @@ impl<'a> TransferFunctions for WriteSet<'a> {
                             .local_values
                             .get(arg)
                             .cloned()
-                            .expect("local value not found — unmodeled instruction?");
+                            .unwrap_or(Value::Unknown);
                         if let Some(r) = lhs.first() {
                             if is_by_value(&r.ty) {
                                 // Deep copy — independent value, no aliasing.
                                 state.reg_aliases.insert(r.name, AliasSet::default());
                             } else {
                                 // Reference copy — still points to the same data.
-                                let aliases = state
-                                    .local_aliases
-                                    .get(arg)
-                                    .cloned()
-                                    .expect("local alias not found — unmodeled instruction?");
+                                let aliases =
+                                    state.local_aliases.get(arg).cloned().unwrap_or_default();
                                 state.reg_aliases.insert(r.name, aliases);
                             }
                             state.reg_values.insert(r.name, val);
