@@ -75,6 +75,16 @@ enum Commands {
         /// Use interprocedural analysis for precise cross-function summaries
         #[arg(long)]
         interprocedural: bool,
+
+        /// Root directory of the sui-packages corpus for dependency resolution.
+        /// When provided, transitive dependencies are resolved before analysis.
+        #[arg(long)]
+        corpus_root: Option<PathBuf>,
+
+        /// Dataset within corpus-root (default: mainnet_most_used).
+        /// Only used when --corpus-root is provided.
+        #[arg(long, default_value = "mainnet_most_used")]
+        dataset: String,
     },
 
     /// Compare two versions of a package and show what changed
@@ -130,13 +140,31 @@ impl From<CliNetwork> for graphql::SuiNetwork {
 }
 
 /// Run the SummarizePackage command.
-fn run_summarize_package(path: PathBuf, all_functions: bool, interprocedural: bool) -> Result<()> {
+fn run_summarize_package(
+    path: PathBuf,
+    all_functions: bool,
+    interprocedural: bool,
+    corpus_root: Option<PathBuf>,
+    dataset: String,
+) -> Result<()> {
     let bytecode_dir = path.join("bytecode_modules");
     if !bytecode_dir.exists() {
         anyhow::bail!("no bytecode_modules/ in {}", path.display());
     }
 
-    let modules = corpus::load_modules(&bytecode_dir)?;
+    let modules = if let Some(root) = corpus_root {
+        // Resolve transitive dependencies via the corpus.
+        let corpus = corpus::Corpus::new(root, &dataset);
+        let pkg_modules = corpus::load_modules(&bytecode_dir)?;
+        if pkg_modules.is_empty() {
+            anyhow::bail!("no modules found");
+        }
+        let self_addr = *pkg_modules[0].address_identifier_at(pkg_modules[0].self_handle().address);
+        let closure = dependency::transitive_closure(self_addr, &corpus, true)?;
+        dependency::load_closure_modules(&closure, &corpus)?
+    } else {
+        corpus::load_modules(&bytecode_dir)?
+    };
     if modules.is_empty() {
         anyhow::bail!("no modules found");
     }
@@ -500,7 +528,9 @@ fn main() -> Result<()> {
             path,
             all_functions,
             interprocedural,
-        } => run_summarize_package(path, all_functions, interprocedural),
+            corpus_root,
+            dataset,
+        } => run_summarize_package(path, all_functions, interprocedural, corpus_root, dataset),
         Commands::SummarizeUpgrades {
             before,
             after,

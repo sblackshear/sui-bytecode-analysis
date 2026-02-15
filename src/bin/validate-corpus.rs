@@ -14,11 +14,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use move_binary_format::CompiledModule;
+use move_core_types::account_address::AccountAddress;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
     call_graph::CallGraph,
-    corpus::{PackageDir, discover_packages, load_modules},
+    corpus::{Corpus, PackageDir, load_modules},
     dataflow::analyses::{liveness, reaching_defs, write_set},
     dependency, entrypoints, object_metadata,
 };
@@ -27,12 +28,13 @@ use sui_bytecode_analysis::{
 #[command(name = "validate-corpus")]
 #[command(about = "Run call-graph and/or dataflow analyses on mainnet packages")]
 struct Cli {
-    /// Path to the dataset directory containing prefix subdirs (0x00..0xff).
-    #[arg(
-        long,
-        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used"
-    )]
-    dataset_path: PathBuf,
+    /// Root directory of the sui-packages corpus (contains dataset subdirs).
+    #[arg(long, default_value = "/Users/shb/sui-packages/packages")]
+    corpus_root: PathBuf,
+
+    /// Primary dataset to validate (subdirectory of corpus-root).
+    #[arg(long, default_value = "mainnet_most_used")]
+    dataset: String,
 
     /// Comma-separated list of analyses to run.
     /// Valid values: call-graphs, dataflow, entrypoints, object-metadata. Default: all.
@@ -362,16 +364,18 @@ fn main() -> Result<()> {
         bail!("--generate requires --analyses call-graphs");
     }
 
-    if !cli.dataset_path.exists() {
+    let dataset_path = cli.corpus_root.join(&cli.dataset);
+    if !dataset_path.exists() {
         bail!(
             "dataset path does not exist: {}\nDownload the mainnet packages dataset first.",
-            cli.dataset_path.display()
+            dataset_path.display()
         );
     }
 
-    let packages = discover_packages(&cli.dataset_path, cli.filter.as_deref())?;
+    let corpus = Corpus::new(cli.corpus_root.clone(), &cli.dataset);
+    let packages = corpus.discover_packages(cli.filter.as_deref())?;
     if packages.is_empty() {
-        bail!("no packages found in {}", cli.dataset_path.display());
+        bail!("no packages found in {}", dataset_path.display());
     }
 
     eprintln!(
@@ -444,6 +448,33 @@ fn main() -> Result<()> {
         if modules.is_empty() {
             return;
         }
+
+        // Resolve transitive dependencies and load all modules.
+        let modules = match (|| -> Result<Vec<CompiledModule>> {
+            let addr = AccountAddress::from_hex_literal(&pkg.package_id)
+                .map_err(|e| anyhow::anyhow!("bad address {}: {e}", pkg.package_id))?;
+            let closure = dependency::transitive_closure(addr, &corpus, false)?;
+            dependency::load_closure_modules(&closure, &corpus)
+        })() {
+            Ok(m) if !m.is_empty() => m,
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("ERROR [dep-resolution] {}: {e:#}", pkg.package_id);
+                if run_call_graph_analysis {
+                    cg_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_dataflow_analysis {
+                    df_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_entrypoints_analysis {
+                    ep_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_object_metadata_analysis {
+                    om_error.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+        };
 
         // Call-graph analysis.
         if run_call_graph_analysis {
