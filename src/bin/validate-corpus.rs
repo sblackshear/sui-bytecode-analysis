@@ -461,23 +461,11 @@ fn main() -> Result<()> {
             return;
         }
 
-        // Collect the self-addresses used by this package's own bytecode.
-        // For upgraded packages these may differ from the on-chain package ID.
-        let pkg_addrs: BTreeSet<AccountAddress> = modules
-            .iter()
-            .map(|m| *m.address_identifier_at(m.self_handle().address))
-            .collect();
-
         // Resolve transitive dependencies and load all modules.
-        let target_addr = match AccountAddress::from_hex_literal(&pkg.package_id) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("ERROR [address] {}: {e:#}", pkg.package_id);
-                return;
-            }
-        };
         let modules = match (|| -> Result<Vec<CompiledModule>> {
-            let closure = dependency::transitive_closure(target_addr, &corpus, false)?;
+            let addr = AccountAddress::from_hex_literal(&pkg.package_id)
+                .map_err(|e| anyhow::anyhow!("bad address {}: {e}", pkg.package_id))?;
+            let closure = dependency::transitive_closure(addr, &corpus, false)?;
             dependency::load_closure_modules(&closure, &corpus)
         })() {
             Ok(m) if !m.is_empty() => m,
