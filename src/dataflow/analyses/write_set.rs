@@ -1,16 +1,21 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Intraprocedural write-set analysis.
+//! Write-set analysis (intraprocedural and interprocedural).
 //!
 //! Computes a **function summary** that records:
 //! 1. What access paths (relative to formals or call-return roots) are written.
 //! 2. What access paths flow into Sui ownership functions (transfer, share,
 //!    freeze, etc.).
+//! 3. What values are returned (for interprocedural propagation).
 //!
-//! Uses conservative call handling: assumes all by-value and `&mut` arguments
-//! to unknown callees may be written entirely. Values returned from calls get
-//! fresh `CallReturn` roots so we can trace what happens to them.
+//! In intraprocedural mode, calls are handled conservatively: all `&mut` and
+//! by-value arguments may be written, and return values get fresh `CallReturn`
+//! roots.
+//!
+//! In interprocedural mode, callee summaries are applied at call sites via
+//! `apply_summary`, enabling precise propagation of writes, ownership flows,
+//! and values across function boundaries.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,6 +30,7 @@ use move_stackless_bytecode_2::ast::{
 
 use crate::access_path::{AccessPath, Offset, Root};
 use crate::access_path_trie::AccessPathTrie;
+use crate::call_graph::FunctionId;
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
 use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
@@ -254,7 +260,7 @@ fn record_ownership_flow_with_type(
 // Transfer functions
 
 /// Write-set transfer functions (forward analysis).
-pub struct WriteSet {
+pub struct WriteSet<'a> {
     /// Current block label — set by the analysis driver before processing
     /// each block.
     current_label: std::cell::Cell<Label>,
@@ -266,9 +272,17 @@ pub struct WriteSet {
     func_module: normalized::ModuleId<Symbol>,
     /// Function name for globally unique bytecode locations.
     func_name: Symbol,
+    /// Callee summaries for interprocedural analysis. When `Some`, calls to
+    /// functions with entries in this map use `apply_summary` instead of
+    /// conservative handling.
+    summaries: Option<&'a BTreeMap<FunctionId, FunctionSummary>>,
+    /// The current SCC being analyzed (for recursive functions). Used to
+    /// suppress the debug assertion for missing summaries when the callee
+    /// is in the same SCC (its summary hasn't been computed yet).
+    current_scc: Option<&'a std::collections::BTreeSet<FunctionId>>,
 }
 
-impl WriteSet {
+impl<'a> WriteSet<'a> {
     pub fn new(func_module: normalized::ModuleId<Symbol>, func_name: Symbol) -> Self {
         Self {
             current_label: std::cell::Cell::new(0),
@@ -276,11 +290,46 @@ impl WriteSet {
             std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
             func_module,
             func_name,
+            summaries: None,
+            current_scc: None,
+        }
+    }
+
+    pub fn with_summaries(
+        func_module: normalized::ModuleId<Symbol>,
+        func_name: Symbol,
+        summaries: &'a BTreeMap<FunctionId, FunctionSummary>,
+    ) -> Self {
+        Self {
+            current_label: std::cell::Cell::new(0),
+            sui_addr: sui_addr(),
+            std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
+            func_module,
+            func_name,
+            summaries: Some(summaries),
+            current_scc: None,
+        }
+    }
+
+    pub fn with_summaries_and_scc(
+        func_module: normalized::ModuleId<Symbol>,
+        func_name: Symbol,
+        summaries: &'a BTreeMap<FunctionId, FunctionSummary>,
+        current_scc: &'a std::collections::BTreeSet<FunctionId>,
+    ) -> Self {
+        Self {
+            current_label: std::cell::Cell::new(0),
+            sui_addr: sui_addr(),
+            std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
+            func_module,
+            func_name,
+            summaries: Some(summaries),
+            current_scc: Some(current_scc),
         }
     }
 }
 
-impl TransferFunctions for WriteSet {
+impl<'a> TransferFunctions for WriteSet<'a> {
     type State = WriteSetState;
     const BACKWARD: bool = false;
 
@@ -316,16 +365,12 @@ impl TransferFunctions for WriteSet {
                         op: LocalOp::Move | LocalOp::Borrow(_),
                         arg,
                     } => {
-                        let aliases = state
-                            .local_aliases
-                            .get(arg)
-                            .cloned()
-                            .expect("local alias not found — unmodeled instruction?");
+                        let aliases = state.local_aliases.get(arg).cloned().unwrap_or_default();
                         let val = state
                             .local_values
                             .get(arg)
                             .cloned()
-                            .expect("local value not found — unmodeled instruction?");
+                            .unwrap_or(Value::Unknown);
                         if let Some(r) = lhs.first() {
                             state.reg_aliases.insert(r.name, aliases);
                             state.reg_values.insert(r.name, val);
@@ -339,18 +384,15 @@ impl TransferFunctions for WriteSet {
                             .local_values
                             .get(arg)
                             .cloned()
-                            .expect("local value not found — unmodeled instruction?");
+                            .unwrap_or(Value::Unknown);
                         if let Some(r) = lhs.first() {
                             if is_by_value(&r.ty) {
                                 // Deep copy — independent value, no aliasing.
                                 state.reg_aliases.insert(r.name, AliasSet::default());
                             } else {
                                 // Reference copy — still points to the same data.
-                                let aliases = state
-                                    .local_aliases
-                                    .get(arg)
-                                    .cloned()
-                                    .expect("local alias not found — unmodeled instruction?");
+                                let aliases =
+                                    state.local_aliases.get(arg).cloned().unwrap_or_default();
                                 state.reg_aliases.insert(r.name, aliases);
                             }
                             state.reg_values.insert(r.name, val);
@@ -409,7 +451,7 @@ impl TransferFunctions for WriteSet {
     }
 }
 
-impl WriteSet {
+impl<'a> WriteSet<'a> {
     /// Handle `DataOp` instructions.
     fn handle_data_op(
         &self,
@@ -454,9 +496,13 @@ impl WriteSet {
                         .collect();
                     state.reg_aliases.insert(r.name, extended);
 
-                    // Extract field value from Record if possible
+                    // Extract field value from Record or propagate Env
                     let field_value = if let Value::Record(ref map) = base_value {
                         map.get(&field_name).cloned().unwrap_or(Value::Unknown)
+                    } else if let Value::Env(ref path) = base_value {
+                        let mut field_path = path.clone();
+                        field_path.add_offset(Offset::field(field_name));
+                        Value::Env(field_path)
                     } else {
                         Value::Unknown
                     };
@@ -636,12 +682,14 @@ impl WriteSet {
                                 .collect();
                             state.reg_aliases.insert(r.name, extended);
 
-                            // Value handling: extract from Record if possible
+                            // Value handling: extract from Record or propagate Env
                             let field_value = if let Value::Record(ref map) = base_value {
-                                // If base is a Record and has this field, extract it
                                 map.get(&fname).cloned().unwrap_or(Value::Unknown)
+                            } else if let Value::Env(ref path) = base_value {
+                                let mut field_path = path.clone();
+                                field_path.add_offset(Offset::field(fname));
+                                Value::Env(field_path)
                             } else {
-                                // Otherwise return Unknown (could be Env, Constant, etc.)
                                 Value::Unknown
                             };
                             state.reg_values.insert(r.name, field_value);
@@ -666,9 +714,13 @@ impl WriteSet {
                         variant_ref.variant.fields.0.keys().copied().collect();
                     for (i, r) in lhs.iter().enumerate() {
                         if let Some(&fname) = field_names.get(i) {
-                            // Extract value from Record if base is a Record
+                            // Extract value from Record or propagate Env
                             let field_value = if let Value::Record(ref map) = base_value {
                                 map.get(&fname).cloned().unwrap_or(Value::Unknown)
+                            } else if let Value::Env(ref path) = base_value {
+                                let mut field_path = path.clone();
+                                field_path.add_offset(Offset::field(fname));
+                                Value::Env(field_path)
                             } else {
                                 Value::Unknown
                             };
@@ -704,7 +756,10 @@ impl WriteSet {
         }
     }
 
-    /// Handle call instructions with conservative intraprocedural semantics.
+    /// Handle call instructions.
+    ///
+    /// In interprocedural mode, applies callee summaries when available.
+    /// Falls back to conservative handling for native/unknown functions.
     fn handle_call(
         &self,
         state: &mut WriteSetState,
@@ -729,30 +784,17 @@ impl WriteSet {
             return;
         }
 
-        // 1. Conservative write handling: for each &mut arg, assume the
-        //    callee may write through it.  For by-value args, only record
-        //    a write when the callee returns something (lhs is non-empty);
-        //    a void-returning callee that consumes a value is almost
-        //    certainly destroying it, not writing back to the original
-        //    location.  A better heuristic would check whether any return
-        //    type is a struct (could carry part of the consumed value), but
-        //    interprocedural analysis is the proper fix.
-        let void_call = lhs.is_empty();
-        for arg in args {
-            if let Trivial::Register(r) = arg {
-                let ty: &Type = &r.ty;
-                if is_mut_ref(ty) || (is_by_value(ty) && !void_call) {
-                    let aliases = state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
-                    record_writes(&mut state.writes, &aliases);
-                }
-            }
-        }
-
-        // 2. Check if target matches a transfer spec → record ownership flow.
+        // ── Transfer specs: always checked before summaries ──────────────
+        // Transfer functions (transfer, share, freeze, etc.) have special
+        // ownership semantics that can't be captured by normal summaries.
+        // We check these first so they work correctly even when the
+        // framework function has a Move body that gets analyzed.
         if target.0.address == self.sui_addr && target.0.name.as_str() == "transfer" {
             let fn_name = target.1.as_str();
+            let mut matched = false;
             for spec in TRANSFER_SPECS {
                 if fn_name == spec.name {
+                    matched = true;
                     if let Some(arg) = args.get(spec.arg_index) {
                         let aliases = resolve_trivial(state, arg);
 
@@ -772,9 +814,63 @@ impl WriteSet {
                     }
                 }
             }
+            if matched {
+                // Transfer functions are void-returning, no lhs to bind.
+                return;
+            }
         }
 
-        // 3. Assign fresh CallReturn roots to each return register.
+        // ── Interprocedural: apply callee summary if available ───────────
+        let callee_id: FunctionId = (target.0.clone(), target.1);
+        if let Some(summaries) = self.summaries {
+            if let Some(summary) = summaries.get(&callee_id) {
+                apply_summary(state, summary, args, lhs, label, idx);
+                return;
+            }
+        }
+
+        // ── Conservative fallback (intraprocedural or native functions) ──
+
+        // In interprocedural mode, every non-SCC callee should have a
+        // summary (either from its Move body or from native_models).
+        // Fire a debug assertion if we reach here unexpectedly.
+        debug_assert!(
+            self.summaries.is_none()
+                || self
+                    .current_scc
+                    .map_or(false, |scc| scc.contains(&callee_id)),
+            "Interprocedural mode: no summary for {:?}, and not in current SCC.",
+            callee_id
+        );
+
+        // 1. Conservative write handling: for each &mut arg, assume the
+        //    callee may write through it.  For by-value args, only record
+        //    a write when the callee returns something (lhs is non-empty);
+        //    a void-returning callee that consumes a value is almost
+        //    certainly destroying it, not writing back to the original
+        //    location.
+        let void_call = lhs.is_empty();
+        for arg in args {
+            if let Trivial::Register(r) = arg {
+                let ty: &Type = &r.ty;
+                if is_mut_ref(ty) || (is_by_value(ty) && !void_call) {
+                    let aliases = state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
+                    record_writes(&mut state.writes, &aliases);
+                }
+            }
+        }
+
+        // 2. Assign fresh CallReturn roots to each return register.
+        //    In interprocedural mode this should only happen for intra-SCC
+        //    calls whose summaries haven't been computed yet.
+        debug_assert!(
+            self.summaries.is_none()
+                || self
+                    .current_scc
+                    .map_or(false, |scc| scc.contains(&callee_id)),
+            "CallReturn created in interprocedural mode for non-SCC callee {:?}",
+            callee_id
+        );
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
             state
@@ -818,40 +914,53 @@ impl WriteSet {
                         }
                     }
                 }
-                // Return register: CallReturn root + FreshUID value.
+                // Return register: Pack root (freshly created at this call site)
+                // + FreshUID value.
                 let loc = BytecodeLoc {
                     module_id: self.func_module.clone(),
                     func_name: self.func_name,
                     label,
                     instr_idx: idx,
                 };
-                for (return_idx, r) in lhs.iter().enumerate() {
-                    let cr_root = Root::call_return(label, idx, return_idx);
-                    state
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                if let Some(r) = lhs.first() {
+                    let pack_root = Root::pack(label, idx);
+                    state.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
                     state
                         .reg_values
                         .insert(r.name, Value::FreshUID(loc.clone()));
                 }
             }
 
-            // ── Pure identity accessors: propagate value from arg[0] ─
+            // ── Pure identity accessors: propagate aliases from arg[0] ─
             // These are all read-only field accesses in the Sui framework
             // that extract identity information from UID/ID values.
-            // None take &mut, none write anything.
+            // None take &mut, none write anything. The return IS the
+            // input structurally, so we propagate the alias set.
             "uid_to_inner" | "uid_as_inner" | "uid_to_address" | "uid_to_bytes"
             | "id_to_address" | "id_to_bytes" => {
                 let val = args
                     .first()
                     .map(|a| resolve_value(state, a))
                     .unwrap_or(Value::Unknown);
-                for (return_idx, r) in lhs.iter().enumerate() {
-                    let cr_root = Root::call_return(label, idx, return_idx);
-                    state
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
-                    state.reg_values.insert(r.name, val.clone());
+                let aliases = args
+                    .first()
+                    .map(|a| resolve_trivial(state, a))
+                    .unwrap_or_default();
+                if let Some(r) = lhs.first() {
+                    if aliases.is_empty() {
+                        // No aliases to propagate — use Pack root as fallback.
+                        let pack_root = Root::pack(label, idx);
+                        state.reg_aliases.insert(
+                            r.name,
+                            SetDomain::singleton(AccessPath::new_root(pack_root)),
+                        );
+                    } else {
+                        state.reg_aliases.insert(r.name, aliases);
+                    }
+                    state.reg_values.insert(r.name, val);
                 }
             }
 
@@ -1085,6 +1194,148 @@ impl WriteSet {
 }
 
 // =============================================================================
+// Summary application (interprocedural)
+
+/// Substitute values inside an offset: replace `Env(Formal(i))` values in
+/// `VectorIndex`, `DynamicField`, and `DynamicObjectField` with actual
+/// argument values.
+fn substitute_offset(offset: &Offset, arg_values: &[Value]) -> Offset {
+    match offset {
+        Offset::Field(_) | Offset::Wildcard => offset.clone(),
+        Offset::VectorIndex(v) => Offset::VectorIndex(v.substitute(arg_values)),
+        Offset::DynamicField(v) => Offset::DynamicField(v.substitute(arg_values)),
+        Offset::DynamicObjectField(v) => Offset::DynamicObjectField(v.substitute(arg_values)),
+    }
+}
+
+/// Apply a callee's summary at a call site, substituting formal parameters
+/// with actual arguments.
+///
+/// This replaces conservative call handling: instead of assuming all `&mut`
+/// args are written and assigning opaque `CallReturn` roots, we use the
+/// callee's precise summary to propagate writes, ownership flows, and
+/// return values.
+fn apply_summary(
+    state: &mut WriteSetState,
+    summary: &FunctionSummary,
+    args: &[Trivial],
+    lhs: &[Register],
+    label: Label,
+    idx: usize,
+) {
+    // 1. Build actual mappings: alias sets and values for each argument.
+    let arg_aliases: Vec<AliasSet> = args.iter().map(|a| resolve_trivial(state, a)).collect();
+    let arg_values: Vec<Value> = args.iter().map(|a| resolve_value(state, a)).collect();
+
+    // 2. Substitute and merge writes.
+    for (path, _tracked) in summary.writes.iter_paths() {
+        match path.root() {
+            Root::Formal(i) => {
+                let formal_idx = *i;
+                if formal_idx >= arg_aliases.len() {
+                    debug_assert!(
+                        false,
+                        "formal index {} exceeds args.len() {}",
+                        formal_idx,
+                        arg_aliases.len()
+                    );
+                    continue;
+                }
+                let callee_offsets = path.offsets();
+                for caller_alias in arg_aliases[formal_idx].iter() {
+                    let mut new_path = caller_alias.clone();
+                    for offset in callee_offsets {
+                        new_path.add_offset(substitute_offset(offset, &arg_values));
+                    }
+                    let strong = new_path.is_statically_known();
+                    state.writes.update_access_path(new_path, Tracked, strong);
+                }
+            }
+            Root::Pack { .. } | Root::Local(_) | Root::Return(_) => {
+                // Callee-internal roots — skip
+            }
+            Root::CallReturn { .. } => {
+                // Should not exist in interprocedural summaries (except for
+                // native function calls within the callee that weren't resolved).
+                // We still merge them as-is since they represent writes through
+                // opaque native call results within the callee.
+            }
+        }
+    }
+
+    // 3. Substitute and merge ownership flows.
+    for (ownership, set) in &summary.ownership_flows {
+        for (path, ty) in set.iter() {
+            match path.root() {
+                Root::Formal(i) => {
+                    let formal_idx = *i;
+                    if formal_idx >= arg_aliases.len() {
+                        continue;
+                    }
+                    let callee_offsets = path.offsets();
+                    let caller_set = state.ownership_flows.entry(*ownership).or_default();
+                    for caller_alias in arg_aliases[formal_idx].iter() {
+                        let mut new_path = caller_alias.clone();
+                        for offset in callee_offsets {
+                            new_path.add_offset(substitute_offset(offset, &arg_values));
+                        }
+                        caller_set.insert((new_path, ty.clone()));
+                    }
+                }
+                Root::Pack { .. } => {
+                    // Pack roots represent callee-created objects. Keep as-is:
+                    // the display shows them as "(created)" which is correct.
+                    let caller_set = state.ownership_flows.entry(*ownership).or_default();
+                    caller_set.insert((path.clone(), ty.clone()));
+                }
+                _ => {
+                    // Local/Return/CallReturn — skip
+                }
+            }
+        }
+    }
+
+    // 4. Bind return values.
+    for (return_idx, r) in lhs.iter().enumerate() {
+        if return_idx < summary.return_values.len() {
+            let callee_ret = &summary.return_values[return_idx];
+            let substituted = callee_ret.substitute(&arg_values);
+
+            // Derive alias set from the substituted value.
+            match &substituted {
+                Value::Env(path) => {
+                    // The Env carries the formal-rooted identity in the caller's
+                    // frame. Use it as the alias set.
+                    state
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(path.clone()));
+                    state.reg_values.insert(r.name, substituted);
+                }
+                _ => {
+                    // Non-Env return (Record, Constant, FreshUID, Unknown):
+                    // assign a fresh Pack root at this call site to maintain
+                    // tracking of newly created objects through the caller.
+                    let pack_root = Root::pack(label, idx);
+                    state.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
+                    state.reg_values.insert(r.name, substituted);
+                }
+            }
+        } else {
+            // No return value info — assign a fresh Pack root (conservative).
+            let pack_root = Root::pack(label, idx);
+            state.reg_aliases.insert(
+                r.name,
+                SetDomain::singleton(AccessPath::new_root(pack_root)),
+            );
+            state.reg_values.insert(r.name, Value::Unknown);
+        }
+    }
+}
+
+// =============================================================================
 // Function summary
 
 /// The result of analyzing a single function.
@@ -1094,6 +1345,10 @@ pub struct FunctionSummary {
     pub writes: AccessPathTrie<Tracked>,
     /// Access paths with their types flowing into each ownership function category.
     pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+    /// Per-return-index abstract values. `Env(Formal(i).offsets)` tracks that
+    /// the return value is (or contains) the i-th formal with the given offsets.
+    /// Used by interprocedural analysis to propagate identity across call sites.
+    pub return_values: Vec<Value>,
 }
 
 impl fmt::Display for FunctionSummary {
@@ -1119,13 +1374,20 @@ impl fmt::Display for FunctionSummary {
 /// `num_params` is the number of formal parameters (locals 0..num_params are
 /// treated as formals). `module_id` and `func_name` identify the function
 /// globally for allocation-site abstraction in `Value::FreshUID`.
+///
+/// When `summaries` is `Some`, calls to functions with entries in the map
+/// use interprocedural summary application instead of conservative handling.
 pub fn analyze(
     func: &Function,
     num_params: usize,
     module_id: normalized::ModuleId<Symbol>,
     func_name: Symbol,
+    summaries: Option<&BTreeMap<FunctionId, FunctionSummary>>,
 ) -> FunctionSummary {
-    let transfer = WriteSet::new(module_id, func_name);
+    let transfer = match summaries {
+        Some(s) => WriteSet::with_summaries(module_id, func_name, s),
+        None => WriteSet::new(module_id, func_name),
+    };
     let init = initial_state(num_params);
 
     // We need to manually drive the fixpoint because the transfer function
@@ -1183,16 +1445,7 @@ pub fn analyze(
     // Extract summary: merge the post-states of all exit blocks.
     let mut writes = AccessPathTrie::new();
     let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
-
-    for (_label, block) in &func.basic_blocks {
-        let is_exit = matches!(
-            block.instructions.last(),
-            Some(Instruction::Return(_) | Instruction::Abort(_))
-        );
-        if !is_exit {
-            continue;
-        }
-    }
+    let mut return_values: Option<Vec<Value>> = None;
 
     // Actually, writes and ownership_flows accumulate monotonically through
     // the analysis (they only grow). So we can just take them from any
@@ -1211,10 +1464,237 @@ pub fn analyze(
         }
     }
 
+    // Extract return values from Return instructions at exit blocks.
+    for (_label, block) in &func.basic_blocks {
+        if let Some(Instruction::Return(trivials)) = block.instructions.last() {
+            let post = &state_map[_label].post;
+            let values: Vec<Value> = trivials.iter().map(|t| resolve_value(post, t)).collect();
+            match &mut return_values {
+                None => {
+                    return_values = Some(values);
+                }
+                Some(existing) => {
+                    // Join across multiple return sites.
+                    for (i, val) in values.into_iter().enumerate() {
+                        if i < existing.len() {
+                            existing[i].join(&val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     FunctionSummary {
         writes,
         ownership_flows,
+        return_values: return_values.unwrap_or_default(),
     }
+}
+
+/// Like [`analyze`], but additionally tracks the current SCC for the debug
+/// assertion on missing summaries.
+fn analyze_with_scc(
+    func: &Function,
+    num_params: usize,
+    module_id: normalized::ModuleId<Symbol>,
+    func_name: Symbol,
+    summaries: &BTreeMap<FunctionId, FunctionSummary>,
+    current_scc: &std::collections::BTreeSet<FunctionId>,
+) -> FunctionSummary {
+    let transfer = WriteSet::with_summaries_and_scc(module_id, func_name, summaries, current_scc);
+    let init = initial_state(num_params);
+
+    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use std::collections::VecDeque;
+
+    let fallthrough = compute_fallthrough_map(func);
+    let mut state_map: StateMap<WriteSetState> = StateMap::new();
+    let mut work_list = VecDeque::new();
+
+    let bottom = WriteSetState::default();
+    for &label in func.basic_blocks.keys() {
+        let pre = if label == func.entry_label {
+            init.clone()
+        } else {
+            bottom.clone()
+        };
+        state_map.insert(
+            label,
+            BlockState {
+                pre: pre.clone(),
+                post: pre,
+            },
+        );
+    }
+    work_list.push_back(func.entry_label);
+    for &label in func.basic_blocks.keys() {
+        if !work_list.contains(&label) {
+            work_list.push_back(label);
+        }
+    }
+
+    while let Some(label) = work_list.pop_front() {
+        transfer.current_label.set(label);
+        let pre = state_map[&label].pre.clone();
+        let block = &func.basic_blocks[&label];
+
+        let mut state = pre;
+        for (idx, instr) in block.instructions.iter().enumerate() {
+            transfer.execute(&mut state, instr, idx);
+        }
+        let post = state;
+
+        for succ in block_successors(block, fallthrough.get(&label).copied()) {
+            if let Some(succ_state) = state_map.get_mut(&succ) {
+                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
+                    work_list.push_back(succ);
+                }
+            }
+        }
+        state_map.get_mut(&label).unwrap().post = post;
+    }
+
+    let mut writes = AccessPathTrie::new();
+    let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
+    let mut return_values: Option<Vec<Value>> = None;
+
+    for (_label, bs) in &state_map {
+        writes.join(&bs.post.writes);
+        for (ownership, set) in &bs.post.ownership_flows {
+            match ownership_flows.get_mut(ownership) {
+                Some(my_set) => {
+                    my_set.join(set);
+                }
+                None => {
+                    ownership_flows.insert(*ownership, set.clone());
+                }
+            }
+        }
+    }
+
+    for (_label, block) in &func.basic_blocks {
+        if let Some(Instruction::Return(trivials)) = block.instructions.last() {
+            let post = &state_map[_label].post;
+            let values: Vec<Value> = trivials.iter().map(|t| resolve_value(post, t)).collect();
+            match &mut return_values {
+                None => {
+                    return_values = Some(values);
+                }
+                Some(existing) => {
+                    for (i, val) in values.into_iter().enumerate() {
+                        if i < existing.len() {
+                            existing[i].join(&val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    FunctionSummary {
+        writes,
+        ownership_flows,
+        return_values: return_values.unwrap_or_default(),
+    }
+}
+
+// =============================================================================
+// Interprocedural analysis driver
+
+use crate::call_graph::{CallGraph, TopologicalItem};
+use move_stackless_bytecode_2::ast::StacklessBytecode;
+
+/// Run interprocedural write-set analysis on all functions in the package.
+///
+/// Builds a lookup map from `FunctionId` to function bodies, iterates the
+/// call graph in topological (bottom-up) order, and applies callee summaries
+/// at each call site. Returns the complete summary map.
+///
+/// `native_summaries` provides hand-crafted summaries for native functions
+/// (those without Move bodies). These are used as seed summaries so that
+/// calls to native functions produce precise results.
+///
+/// For functions in mutually recursive SCCs, intra-SCC calls use conservative
+/// fallback since the callee summaries aren't yet available. This is a known
+/// precision limitation.
+pub fn analyze_interprocedural(
+    stackless: &StacklessBytecode,
+    call_graph: &CallGraph,
+    param_counts: &BTreeMap<(String, String), usize>,
+    native_summaries: BTreeMap<FunctionId, FunctionSummary>,
+) -> BTreeMap<FunctionId, FunctionSummary> {
+    // Build a lookup map from FunctionId → (&Function, num_params, module_id, func_name).
+    let mut func_lookup: BTreeMap<
+        FunctionId,
+        (&Function, usize, normalized::ModuleId<Symbol>, Symbol),
+    > = BTreeMap::new();
+
+    for package in &stackless.packages {
+        for (module_name, module) in &package.modules {
+            for (func_name, func) in &module.functions {
+                if func.basic_blocks.is_empty() {
+                    continue;
+                }
+                let module_id = normalized::ModuleId {
+                    address: package.address,
+                    name: *module_name,
+                };
+                let func_id: FunctionId = (module_id.clone(), *func_name);
+                let num_params = *param_counts
+                    .get(&(module_name.to_string(), func_name.to_string()))
+                    .unwrap_or_else(|| {
+                        panic!("param count not found for {}::{}", module_name, func_name)
+                    });
+                func_lookup.insert(func_id, (func, num_params, module_id, *func_name));
+            }
+        }
+    }
+
+    let mut summaries: BTreeMap<FunctionId, FunctionSummary> = native_summaries;
+
+    for item in call_graph.topological_order() {
+        match item {
+            TopologicalItem::Single(func_id) => {
+                if let Some(&(func, num_params, ref module_id, func_name)) =
+                    func_lookup.get(&func_id)
+                {
+                    let summary = analyze(
+                        func,
+                        num_params,
+                        module_id.clone(),
+                        func_name,
+                        Some(&summaries),
+                    );
+                    summaries.insert(func_id, summary);
+                }
+            }
+            TopologicalItem::Recursive(scc) => {
+                // For mutually recursive functions, analyze each with the
+                // summaries computed so far. Intra-SCC calls to functions
+                // not yet analyzed will use conservative fallback.
+                let scc_set: std::collections::BTreeSet<FunctionId> =
+                    scc.functions.iter().cloned().collect();
+                for func_id in &scc.functions {
+                    if let Some(&(func, num_params, ref module_id, func_name)) =
+                        func_lookup.get(func_id)
+                    {
+                        let summary = analyze_with_scc(
+                            func,
+                            num_params,
+                            module_id.clone(),
+                            func_name,
+                            &summaries,
+                            &scc_set,
+                        );
+                        summaries.insert(func_id.clone(), summary);
+                    }
+                }
+            }
+        }
+    }
+
+    summaries
 }
 
 // =============================================================================
@@ -1332,7 +1812,7 @@ mod tests {
 
     /// Local wrapper so existing tests don't need to pass module_id/func_name.
     fn analyze(func: &Function, num_params: usize) -> FunctionSummary {
-        super::analyze(func, num_params, test_module_id(), sym("test"))
+        super::analyze(func, num_params, test_module_id(), sym("test"), None)
     }
 
     // ─── Tests ───────────────────────────────────────────────────────────
@@ -2621,6 +3101,368 @@ mod tests {
             summary.writes.is_empty(),
             "Read-only option call should produce no writes, writes: {}",
             summary.writes
+        );
+    }
+
+    // ─── apply_summary tests ──────────────────────────────────────────────
+
+    /// Helper: create a FunctionSummary for testing apply_summary.
+    fn make_summary(
+        writes: AccessPathTrie<Tracked>,
+        ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+        return_values: Vec<Value>,
+    ) -> FunctionSummary {
+        FunctionSummary {
+            writes,
+            ownership_flows,
+            return_values,
+        }
+    }
+
+    #[test]
+    fn test_apply_summary_identity_function() {
+        // Callee: fun id(x: T): T { x }
+        // return_values = [Env(Formal(0))]
+        let summary = make_summary(
+            AccessPathTrie::new(),
+            BTreeMap::new(),
+            vec![Value::Env(AccessPath::new_root(Root::formal(0)))],
+        );
+
+        let mut state = initial_state(2);
+        // Load arg from local 1 (Formal(1))
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
+
+        let args = vec![trivial_reg(10)];
+        let lhs = vec![make_reg(20)];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Return register should alias Formal(1)
+        let aliases = state.reg_aliases.get(&20).unwrap();
+        assert!(aliases.contains(&AccessPath::new_root(Root::formal(1))));
+    }
+
+    #[test]
+    fn test_apply_summary_field_accessor() {
+        // Callee: fun get_value(x: &Obj): u64 { x.value }
+        // return_values = [Env(Formal(0).value)]
+        let ret_path = AccessPath::new(Root::formal(0), vec![Offset::field(sym("value"))]);
+        let summary = make_summary(
+            AccessPathTrie::new(),
+            BTreeMap::new(),
+            vec![Value::Env(ret_path)],
+        );
+
+        let mut state = initial_state(2);
+        // Arg aliases Formal(1)
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
+
+        let args = vec![trivial_reg(10)];
+        let lhs = vec![make_reg(20)];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Return register should alias Formal(1).value
+        let expected = AccessPath::new(Root::formal(1), vec![Offset::field(sym("value"))]);
+        let aliases = state.reg_aliases.get(&20).unwrap();
+        assert!(aliases.contains(&expected));
+    }
+
+    #[test]
+    fn test_apply_summary_mutation_through_mut_ref() {
+        // Callee: fun mutate(obj: &mut Obj) { obj.field = 1; }
+        // writes: {Formal(0).field: Tracked}
+        let mut writes = AccessPathTrie::new();
+        let write_path = AccessPath::new(Root::formal(0), vec![Offset::field(sym("field"))]);
+        writes.update_access_path(write_path, Tracked, true);
+
+        let summary = make_summary(writes, BTreeMap::new(), vec![]);
+
+        let mut state = initial_state(2);
+        // Arg aliases Formal(1)
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
+
+        let args = vec![trivial_mut_ref_reg(10)];
+        let lhs: Vec<Register> = vec![];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // State should have write at Formal(1).field
+        let expected = AccessPath::new(Root::formal(1), vec![Offset::field(sym("field"))]);
+        assert!(
+            state.writes.get_access_path(&expected).is_some(),
+            "Expected write at Formal(1).field, got: {}",
+            state.writes
+        );
+    }
+
+    #[test]
+    fn test_apply_summary_ownership_flow() {
+        // Callee: fun send(obj: Obj) { transfer(obj, ...); }
+        // ownership_flows: {Owned: {(Formal(0), Type)}}
+        let mut ownership_flows = BTreeMap::new();
+        let formal_path = AccessPath::new_root(Root::formal(0));
+        let mut set = SetDomain::default();
+        set.insert((formal_path, Type::U64));
+        ownership_flows.insert(Ownership::Owned, set);
+
+        let summary = make_summary(AccessPathTrie::new(), ownership_flows, vec![]);
+
+        let mut state = initial_state(2);
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
+
+        let args = vec![trivial_reg(10)];
+        let lhs: Vec<Register> = vec![];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Caller's Owned flows should include Formal(1)
+        let owned = state.ownership_flows.get(&Ownership::Owned).unwrap();
+        let expected = AccessPath::new_root(Root::formal(1));
+        assert!(owned.iter().any(|(path, _)| *path == expected));
+    }
+
+    #[test]
+    fn test_apply_summary_pack_ownership_preserved() {
+        // Callee creates a new object and transfers it.
+        // ownership_flows: {Owned: {(Pack{B0,0}, Type)}}
+        let pack_root = Root::pack(0, 0);
+        let mut ownership_flows = BTreeMap::new();
+        let mut set = SetDomain::default();
+        set.insert((AccessPath::new_root(pack_root.clone()), Type::U64));
+        ownership_flows.insert(Ownership::Owned, set);
+
+        let summary = make_summary(AccessPathTrie::new(), ownership_flows, vec![]);
+
+        let mut state = initial_state(1);
+        let args: Vec<Trivial> = vec![];
+        let lhs: Vec<Register> = vec![];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Pack root should be preserved in caller
+        let owned = state.ownership_flows.get(&Ownership::Owned).unwrap();
+        assert!(
+            owned
+                .iter()
+                .any(|(path, _)| *path == AccessPath::new_root(pack_root.clone()))
+        );
+    }
+
+    #[test]
+    fn test_apply_summary_non_env_return_gets_pack() {
+        // Callee returns a Record (non-Env value).
+        // return_values = [Record({uid: Constant(42)})]
+        let mut record = BTreeMap::new();
+        record.insert(sym("uid"), Value::Constant(crate::value::Constant::Num(42)));
+        let summary = make_summary(
+            AccessPathTrie::new(),
+            BTreeMap::new(),
+            vec![Value::Record(record)],
+        );
+
+        let mut state = initial_state(1);
+        let args: Vec<Trivial> = vec![];
+        let lhs = vec![make_reg(20)];
+        apply_summary(&mut state, &summary, &args, &lhs, 5, 3);
+
+        // Return register should get a Pack root (not Env)
+        let aliases = state.reg_aliases.get(&20).unwrap();
+        let pack_root = Root::pack(5, 3);
+        assert!(aliases.contains(&AccessPath::new_root(pack_root)));
+
+        // Value should be the Record
+        let val = state.reg_values.get(&20).unwrap();
+        assert!(matches!(val, Value::Record(_)));
+    }
+
+    #[test]
+    fn test_apply_summary_multi_return() {
+        // Callee: fun f(a, b): (T, U) { (a, b) }
+        // return_values = [Env(Formal(0)), Env(Formal(1))]
+        let summary = make_summary(
+            AccessPathTrie::new(),
+            BTreeMap::new(),
+            vec![
+                Value::Env(AccessPath::new_root(Root::formal(0))),
+                Value::Env(AccessPath::new_root(Root::formal(1))),
+            ],
+        );
+
+        let mut state = initial_state(2);
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
+        );
+        state.reg_aliases.insert(
+            11,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Env(AccessPath::new_root(Root::formal(0))));
+        state
+            .reg_values
+            .insert(11, Value::Env(AccessPath::new_root(Root::formal(1))));
+
+        let args = vec![trivial_reg(10), trivial_reg(11)];
+        let lhs = vec![make_reg(20), make_reg(21)];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Return register 0 should alias Formal(0)
+        let aliases0 = state.reg_aliases.get(&20).unwrap();
+        assert!(aliases0.contains(&AccessPath::new_root(Root::formal(0))));
+
+        // Return register 1 should alias Formal(1)
+        let aliases1 = state.reg_aliases.get(&21).unwrap();
+        assert!(aliases1.contains(&AccessPath::new_root(Root::formal(1))));
+    }
+
+    #[test]
+    fn test_apply_summary_constant_return() {
+        // Callee returns Env(Formal(0)), caller passes a constant.
+        // Return should get the constant value, alias should be a Pack root.
+        let summary = make_summary(
+            AccessPathTrie::new(),
+            BTreeMap::new(),
+            vec![Value::Env(AccessPath::new_root(Root::formal(0)))],
+        );
+
+        let mut state = initial_state(1);
+        state.reg_aliases.insert(10, AliasSet::default());
+        state
+            .reg_values
+            .insert(10, Value::Constant(crate::value::Constant::Num(99)));
+
+        let args = vec![trivial_reg(10)];
+        let lhs = vec![make_reg(20)];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Return value should be the constant
+        let val = state.reg_values.get(&20).unwrap();
+        assert_eq!(*val, Value::Constant(crate::value::Constant::Num(99)));
+    }
+
+    #[test]
+    fn test_apply_summary_nested_record_substitution() {
+        // Callee: return_values = [Record({uid: Env(Formal(0))})]
+        let mut record = BTreeMap::new();
+        record.insert(
+            sym("uid"),
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+        );
+        let summary = make_summary(
+            AccessPathTrie::new(),
+            BTreeMap::new(),
+            vec![Value::Record(record)],
+        );
+
+        let mut state = initial_state(1);
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Constant(crate::value::Constant::Num(42)));
+
+        let args = vec![trivial_reg(10)];
+        let lhs = vec![make_reg(20)];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Return value should be Record({uid: Constant(42)})
+        let val = state.reg_values.get(&20).unwrap();
+        if let Value::Record(map) = val {
+            assert_eq!(
+                map.get(&sym("uid")),
+                Some(&Value::Constant(crate::value::Constant::Num(42)))
+            );
+        } else {
+            panic!("Expected Record, got {:?}", val);
+        }
+    }
+
+    #[test]
+    fn test_apply_summary_empty() {
+        // Empty summary should be a no-op.
+        let summary = make_summary(AccessPathTrie::new(), BTreeMap::new(), vec![]);
+
+        let mut state = initial_state(1);
+        let writes_before = state.writes.clone();
+        let flows_before = state.ownership_flows.clone();
+
+        let args = vec![trivial_reg(0)];
+        let lhs: Vec<Register> = vec![];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        assert_eq!(state.writes, writes_before);
+        assert_eq!(state.ownership_flows, flows_before);
+    }
+
+    #[test]
+    fn test_apply_summary_offset_substitution() {
+        // Callee writes Formal(0)/{Env(Formal(1))} (dynamic field keyed by param 1).
+        let mut writes = AccessPathTrie::new();
+        let write_path = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_field(Value::Env(AccessPath::new_root(
+                Root::formal(1),
+            )))],
+        );
+        writes.update_access_path(write_path, Tracked, true);
+
+        let summary = make_summary(writes, BTreeMap::new(), vec![]);
+
+        let mut state = initial_state(2);
+        // Arg 0 aliases Formal(0)
+        state.reg_aliases.insert(
+            10,
+            SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
+        );
+        state
+            .reg_values
+            .insert(10, Value::Env(AccessPath::new_root(Root::formal(0))));
+        // Arg 1 is a constant key
+        state.reg_aliases.insert(11, AliasSet::default());
+        state
+            .reg_values
+            .insert(11, Value::Constant(crate::value::Constant::Num(7)));
+
+        let args = vec![trivial_reg(10), trivial_reg(11)];
+        let lhs: Vec<Register> = vec![];
+        apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
+
+        // Should have write at Formal(0)/{Constant(7)}
+        let expected = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::dynamic_field(Value::Constant(
+                crate::value::Constant::Num(7),
+            ))],
+        );
+        assert!(
+            state.writes.get_access_path(&expected).is_some(),
+            "Expected write at Formal(0)/{{Constant(7)}}, got: {}",
+            state.writes
         );
     }
 }

@@ -26,7 +26,7 @@ env_reads::env_through_local_vec(p0: &mut vector<u64>, p1: u64)
 
 env_reads::field_read_not_env(p0: &mut vector<u64>, p1: &Container)
   writes:
-    p0[_]
+    p0[Env(p1.index)]
 
 env_reads::formal_as_df_key(p0: &mut Registry, p1: u64)
   writes:

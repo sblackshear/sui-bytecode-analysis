@@ -5,7 +5,7 @@
 //! dataflow analyses on mainnet packages.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -14,25 +14,27 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use move_binary_format::CompiledModule;
+use move_core_types::account_address::AccountAddress;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
     call_graph::CallGraph,
-    corpus::{PackageDir, discover_packages, load_modules},
+    corpus::{Corpus, PackageDir, load_modules},
     dataflow::analyses::{liveness, reaching_defs, write_set},
-    dependency, entrypoints, object_metadata,
+    dependency, entrypoints, native_models, object_metadata,
 };
 
 #[derive(Parser)]
 #[command(name = "validate-corpus")]
 #[command(about = "Run call-graph and/or dataflow analyses on mainnet packages")]
 struct Cli {
-    /// Path to the dataset directory containing prefix subdirs (0x00..0xff).
-    #[arg(
-        long,
-        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used"
-    )]
-    dataset_path: PathBuf,
+    /// Root directory of the sui-packages corpus (contains dataset subdirs).
+    #[arg(long, default_value = "/Users/shb/sui-packages/packages")]
+    corpus_root: PathBuf,
+
+    /// Primary dataset to validate (subdirectory of corpus-root).
+    #[arg(long, default_value = "mainnet_most_used")]
+    dataset: String,
 
     /// Comma-separated list of analyses to run.
     /// Valid values: call-graphs, dataflow, entrypoints, object-metadata. Default: all.
@@ -50,6 +52,10 @@ struct Cli {
     /// Process only packages whose ID starts with this prefix (e.g., "0x00").
     #[arg(long)]
     filter: Option<String>,
+
+    /// Use intraprocedural write-set analysis (default is interprocedural)
+    #[arg(long)]
+    intraprocedural: bool,
 }
 
 // ── Call-graph serde types ──────────────────────────────────────────────────
@@ -75,22 +81,28 @@ enum CallGraphResult {
     NoReference,
 }
 
-fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, CallGraph)> {
+fn extract_call_graph(
+    modules: &[CompiledModule],
+    pkg_addrs: &BTreeSet<AccountAddress>,
+) -> Result<(PackageCallGraph, CallGraph)> {
     let model = dependency::build_model(modules);
 
     let mut module_graphs: Vec<ModuleCallGraph> = Vec::new();
-    let mut package_id_str = None;
 
     for module in model.modules() {
         let module_id = module.id();
-        let module_name = module.name().as_str().to_owned();
 
-        if package_id_str.is_none() {
-            package_id_str = Some(format!(
-                "0x{}",
-                module_id.address.to_canonical_string(false)
-            ));
+        // Only include modules belonging to the target package; dependency
+        // modules are loaded for cross-package call resolution but should
+        // not appear as top-level entries in the call graph.  We use the
+        // set of self-addresses from the package's own bytecode rather than
+        // the on-chain package ID because upgraded packages keep their
+        // original address in the bytecode.
+        if !pkg_addrs.contains(&module_id.address) {
+            continue;
         }
+
+        let module_name = module.name().as_str().to_owned();
 
         let mut call_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -120,7 +132,11 @@ fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, C
 
     module_graphs.sort_by(|a, b| a.module_name.cmp(&b.module_name));
 
-    let pkg_id = package_id_str.unwrap_or_default();
+    let pkg_id = pkg_addrs
+        .iter()
+        .next()
+        .map(|a| format!("0x{}", a.to_canonical_string(false)))
+        .unwrap_or_default();
     let call_graph = CallGraph::from_model(&model);
 
     Ok((
@@ -199,12 +215,14 @@ fn compare_call_graphs(expected: &PackageCallGraph, actual: &PackageCallGraph) -
 fn run_call_graphs(
     pkg: &PackageDir,
     modules: &[CompiledModule],
+    pkg_addrs: &BTreeSet<AccountAddress>,
     generate: bool,
     output_dir: Option<&Path>,
 ) -> Result<CallGraphResult> {
-    let (mut actual, _call_graph) = extract_call_graph(modules)?;
+    let (mut actual, _call_graph) = extract_call_graph(modules, pkg_addrs)?;
 
-    // Override with the canonical package ID from directory structure.
+    // Override with the canonical package ID from directory structure
+    // (may differ from the bytecode self-address for upgraded packages).
     actual.package_id = pkg.package_id.clone();
 
     if generate {
@@ -246,7 +264,7 @@ struct DataflowStats {
     total_blocks: usize,
 }
 
-fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
+fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<DataflowStats> {
     // Build a map of (module_name, func_name) → num_params from compiled modules.
     // Include framework modules so we have param counts for all functions in the model.
     let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -285,10 +303,11 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
         total_blocks: 0,
     };
 
+    // Run liveness and reaching defs per-function, and gather stats.
     for package in &stackless.packages {
-        for (module_name, module) in &package.modules {
+        for (_module_name, module) in &package.modules {
             stats.modules += 1;
-            for (func_name, func) in &module.functions {
+            for (_func_name, func) in &module.functions {
                 stats.functions += 1;
 
                 if func.basic_blocks.is_empty() {
@@ -301,17 +320,39 @@ fn run_dataflow(modules: &[CompiledModule]) -> Result<DataflowStats> {
 
                 let num_locals = reaching_defs::count_locals(func);
                 let _reaching_result = reaching_defs::analyze(func, num_locals);
+            }
+        }
+    }
 
-                let num_params = *param_counts
-                    .get(&(module_name.to_string(), func_name.to_string()))
-                    .unwrap_or_else(|| {
-                        panic!("param count not found for {}::{}", module_name, func_name)
-                    });
-                let module_id = move_binary_format::normalized::ModuleId {
-                    address: package.address,
-                    name: *module_name,
-                };
-                let _write_set_result = write_set::analyze(func, num_params, module_id, *func_name);
+    // Write-set analysis: interprocedural or per-function.
+    if interprocedural {
+        let call_graph = CallGraph::from_model(&model);
+        let native_summaries = native_models::build_native_summaries();
+        let _summaries = write_set::analyze_interprocedural(
+            &stackless,
+            &call_graph,
+            &param_counts,
+            native_summaries,
+        );
+    } else {
+        for package in &stackless.packages {
+            for (module_name, module) in &package.modules {
+                for (func_name, func) in &module.functions {
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+                    let num_params = *param_counts
+                        .get(&(module_name.to_string(), func_name.to_string()))
+                        .unwrap_or_else(|| {
+                            panic!("param count not found for {}::{}", module_name, func_name)
+                        });
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: package.address,
+                        name: *module_name,
+                    };
+                    let _write_set_result =
+                        write_set::analyze(func, num_params, module_id, *func_name, None);
+                }
             }
         }
     }
@@ -341,16 +382,18 @@ fn main() -> Result<()> {
         bail!("--generate requires --analyses call-graphs");
     }
 
-    if !cli.dataset_path.exists() {
+    let dataset_path = cli.corpus_root.join(&cli.dataset);
+    if !dataset_path.exists() {
         bail!(
             "dataset path does not exist: {}\nDownload the mainnet packages dataset first.",
-            cli.dataset_path.display()
+            dataset_path.display()
         );
     }
 
-    let packages = discover_packages(&cli.dataset_path, cli.filter.as_deref())?;
+    let corpus = Corpus::new(cli.corpus_root.clone(), &cli.dataset);
+    let packages = corpus.discover_packages(cli.filter.as_deref())?;
     if packages.is_empty() {
-        bail!("no packages found in {}", cli.dataset_path.display());
+        bail!("no packages found in {}", dataset_path.display());
     }
 
     eprintln!(
@@ -393,6 +436,7 @@ fn main() -> Result<()> {
 
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
+    let interprocedural = !cli.intraprocedural;
 
     packages.par_iter().for_each(|pkg| {
         let bytecode_dir = pkg.path.join("bytecode_modules");
@@ -423,9 +467,48 @@ fn main() -> Result<()> {
             return;
         }
 
+        // Collect the self-addresses used by this package's own bytecode.
+        // For upgraded packages these may differ from the on-chain package ID.
+        let pkg_addrs: BTreeSet<AccountAddress> = modules
+            .iter()
+            .map(|m| *m.address_identifier_at(m.self_handle().address))
+            .collect();
+
+        // Resolve transitive dependencies and load all modules.
+        let target_addr = match AccountAddress::from_hex_literal(&pkg.package_id) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("ERROR [address] {}: {e:#}", pkg.package_id);
+                return;
+            }
+        };
+        let modules = match (|| -> Result<Vec<CompiledModule>> {
+            let closure = dependency::transitive_closure(target_addr, &corpus, false)?;
+            dependency::load_closure_modules(&closure, &corpus)
+        })() {
+            Ok(m) if !m.is_empty() => m,
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("ERROR [dep-resolution] {}: {e:#}", pkg.package_id);
+                if run_call_graph_analysis {
+                    cg_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_dataflow_analysis {
+                    df_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_entrypoints_analysis {
+                    ep_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_object_metadata_analysis {
+                    om_error.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
+        };
+
         // Call-graph analysis.
         if run_call_graph_analysis {
-            match run_call_graphs(pkg, &modules, generate, output_dir) {
+            match run_call_graphs(pkg, &modules, &pkg_addrs, generate, output_dir) {
                 Ok(CallGraphResult::Pass | CallGraphResult::NoReference) => {
                     cg_pass.fetch_add(1, Ordering::Relaxed);
                 }
@@ -453,7 +536,7 @@ fn main() -> Result<()> {
 
         // Dataflow analysis.
         if run_dataflow_analysis {
-            match run_dataflow(&modules) {
+            match run_dataflow(&modules, interprocedural) {
                 Ok(stats) => {
                     df_pass.fetch_add(1, Ordering::Relaxed);
                     df_modules.fetch_add(stats.modules, Ordering::Relaxed);

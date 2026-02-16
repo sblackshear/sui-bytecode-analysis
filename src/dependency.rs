@@ -8,7 +8,6 @@
 //! dependency-closed.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
@@ -17,7 +16,7 @@ use move_core_types::account_address::AccountAddress;
 use move_model_2::compiled_model::Model;
 use sui_framework::BuiltInFramework;
 
-use crate::corpus::{load_modules, package_path};
+use crate::corpus::{Corpus, load_modules};
 
 /// Addresses of the built-in framework packages (0x1, 0x2, 0x3, 0xb, 0xdee9).
 static FRAMEWORK_ADDRESSES: LazyLock<BTreeSet<AccountAddress>> = LazyLock::new(|| {
@@ -57,7 +56,7 @@ pub fn build_model(modules: &[CompiledModule]) -> Model {
         }
     }
     let config = move_model_2::model::ModelConfig {
-        allow_missing_dependencies: false,
+        allow_missing_dependencies: true,
     };
     Model::from_compiled_with_config(config, &BTreeMap::new(), all)
 }
@@ -102,7 +101,7 @@ pub fn extract_dependency_addresses(modules: &[CompiledModule]) -> BTreeSet<Acco
 /// missing addresses into `DependencyClosure::missing`.
 pub fn transitive_closure(
     target: AccountAddress,
-    dataset_path: &Path,
+    corpus: &Corpus,
     panic_on_missing: bool,
 ) -> Result<DependencyClosure> {
     let mut visited = BTreeSet::new();
@@ -119,22 +118,24 @@ pub fn transitive_closure(
             continue;
         }
 
-        let bytecode_dir = package_path(dataset_path, &addr).join("bytecode_modules");
-
-        if !bytecode_dir.exists() {
-            if panic_on_missing {
-                panic!(
-                    "missing dependency 0x{} required by transitive closure of 0x{}",
-                    addr.to_canonical_string(false),
-                    target.to_canonical_string(false),
-                );
+        let pkg_dir = match corpus.find_package(&addr) {
+            Some(dir) => dir,
+            None => {
+                if panic_on_missing {
+                    panic!(
+                        "missing dependency 0x{} required by transitive closure of 0x{}",
+                        addr.to_canonical_string(false),
+                        target.to_canonical_string(false),
+                    );
+                }
+                missing.insert(addr);
+                continue;
             }
-            missing.insert(addr);
-            continue;
-        }
+        };
 
         order.push(addr);
 
+        let bytecode_dir = pkg_dir.join("bytecode_modules");
         let modules = load_modules(&bytecode_dir).with_context(|| {
             format!("loading modules for 0x{}", addr.to_canonical_string(false))
         })?;
@@ -155,14 +156,14 @@ pub fn transitive_closure(
 /// Load all `.mv` modules for every package in the closure into a flat `Vec`.
 pub fn load_closure_modules(
     closure: &DependencyClosure,
-    dataset_path: &Path,
+    corpus: &Corpus,
 ) -> Result<Vec<CompiledModule>> {
     let mut all_modules = Vec::new();
     for &addr in &closure.packages {
-        let bytecode_dir = package_path(dataset_path, &addr).join("bytecode_modules");
-        if !bytecode_dir.exists() {
+        let Some(pkg_dir) = corpus.find_package(&addr) else {
             continue;
-        }
+        };
+        let bytecode_dir = pkg_dir.join("bytecode_modules");
         let modules = load_modules(&bytecode_dir).with_context(|| {
             format!("loading modules for 0x{}", addr.to_canonical_string(false))
         })?;
@@ -172,7 +173,7 @@ pub fn load_closure_modules(
 }
 
 /// Build a `Model` containing all modules in the closure plus framework modules.
-pub fn build_closure_model(closure: &DependencyClosure, dataset_path: &Path) -> Result<Model> {
-    let modules = load_closure_modules(closure, dataset_path)?;
+pub fn build_closure_model(closure: &DependencyClosure, corpus: &Corpus) -> Result<Model> {
+    let modules = load_closure_modules(closure, corpus)?;
     Ok(build_model(&modules))
 }

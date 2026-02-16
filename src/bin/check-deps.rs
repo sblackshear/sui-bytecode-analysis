@@ -15,7 +15,7 @@ use clap::Parser;
 use move_core_types::account_address::AccountAddress;
 use rayon::prelude::*;
 use sui_bytecode_analysis::{
-    corpus::{discover_packages, package_path},
+    corpus::{Corpus, package_path},
     dependency,
 };
 
@@ -23,16 +23,13 @@ use sui_bytecode_analysis::{
 #[command(name = "check-deps")]
 #[command(about = "Check dependency closure of a bytecode corpus")]
 struct Cli {
-    /// Path to the dataset directory containing prefix subdirs (0x00..0xff).
-    #[arg(
-        long,
-        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used"
-    )]
-    dataset_path: PathBuf,
+    /// Root directory of the sui-packages corpus (contains dataset subdirs).
+    #[arg(long, default_value = "/Users/shb/sui-packages/packages")]
+    corpus_root: PathBuf,
 
-    /// Fallback dataset to probe for missing dependencies.
-    #[arg(long, default_value = "/Users/shb/sui-packages/packages/mainnet")]
-    fallback_path: PathBuf,
+    /// Primary dataset to check (subdirectory of corpus-root).
+    #[arg(long, default_value = "mainnet_most_used")]
+    dataset: String,
 
     /// Process only packages whose ID starts with this prefix (e.g., "0x00").
     #[arg(long)]
@@ -53,17 +50,19 @@ struct PkgResult {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if !cli.dataset_path.exists() {
-        bail!(
-            "dataset path does not exist: {}",
-            cli.dataset_path.display()
-        );
+    let dataset_path = cli.corpus_root.join(&cli.dataset);
+    if !dataset_path.exists() {
+        bail!("dataset path does not exist: {}", dataset_path.display());
     }
 
+    // Use a primary-only corpus so "missing" reflects what's absent from the
+    // primary dataset (fallback availability is reported separately).
+    let corpus = Corpus::single(dataset_path.clone());
+
     // 1. Discover packages.
-    let packages = discover_packages(&cli.dataset_path, cli.filter.as_deref())?;
+    let packages = corpus.discover_packages(cli.filter.as_deref())?;
     if packages.is_empty() {
-        bail!("no packages found in {}", cli.dataset_path.display());
+        bail!("no packages found in {}", dataset_path.display());
     }
     eprintln!("Discovered {} packages", packages.len());
 
@@ -76,7 +75,7 @@ fn main() -> Result<()> {
             return;
         };
 
-        match dependency::transitive_closure(addr, &cli.dataset_path, false) {
+        match dependency::transitive_closure(addr, &corpus, false) {
             Ok(closure) => {
                 results.lock().unwrap().push(PkgResult {
                     package_id: pkg.package_id.clone(),
@@ -109,11 +108,12 @@ fn main() -> Result<()> {
     }
 
     // 4. Check fallback availability for each missing address.
-    let has_fallback = cli.fallback_path.exists();
+    let fallback_path = cli.corpus_root.join("mainnet");
+    let has_fallback = cli.dataset != "mainnet" && fallback_path.exists();
     let mut in_fallback: BTreeSet<AccountAddress> = BTreeSet::new();
     if has_fallback {
         for &addr in missing_demand.keys() {
-            let probe = package_path(&cli.fallback_path, &addr).join("bytecode_modules");
+            let probe = package_path(&fallback_path, &addr).join("bytecode_modules");
             if probe.exists() {
                 in_fallback.insert(addr);
             }
@@ -123,9 +123,9 @@ fn main() -> Result<()> {
     // 5. Print summary report.
     println!("=== Dependency Closure Report ===");
     println!();
-    println!("Dataset:  {}", cli.dataset_path.display());
+    println!("Dataset:  {}", dataset_path.display());
     if has_fallback {
-        println!("Fallback: {}", cli.fallback_path.display());
+        println!("Fallback: {}", fallback_path.display());
     }
     println!();
     println!("Total packages:    {}", results.len());

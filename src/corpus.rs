@@ -98,3 +98,55 @@ pub fn package_path(dataset_path: &Path, addr: &AccountAddress) -> PathBuf {
     let remaining = &hex[2..];
     dataset_path.join(format!("0x{prefix}")).join(remaining)
 }
+
+/// A handle to the sui-packages corpus on disk.
+///
+/// Knows the directory layout (`root/{dataset}/0xPP/REMAINING/bytecode_modules/`)
+/// and resolves packages by searching the primary dataset first, then falling
+/// back to `mainnet`.
+pub struct Corpus {
+    /// Ordered dataset directories to search (primary first, then fallback).
+    search_paths: Vec<PathBuf>,
+}
+
+impl Corpus {
+    /// Create a corpus rooted at `root` with `primary` as the preferred dataset.
+    ///
+    /// Falls back to `mainnet` when a package isn't in the primary dataset.
+    /// If the primary dataset *is* `mainnet`, no fallback is added.
+    pub fn new(root: PathBuf, primary: &str) -> Self {
+        let mut search_paths = vec![root.join(primary)];
+        if primary != "mainnet" {
+            let fallback = root.join("mainnet");
+            if !search_paths.contains(&fallback) {
+                search_paths.push(fallback);
+            }
+        }
+        Corpus { search_paths }
+    }
+
+    /// Create a corpus that only searches a single dataset directory (no fallback).
+    pub fn single(dataset_path: PathBuf) -> Self {
+        Corpus {
+            search_paths: vec![dataset_path],
+        }
+    }
+
+    /// Find the package directory for `addr`, searching datasets in order.
+    ///
+    /// Returns the path to the package dir (containing `bytecode_modules/`).
+    pub fn find_package(&self, addr: &AccountAddress) -> Option<PathBuf> {
+        for base in &self.search_paths {
+            let dir = package_path(base, addr);
+            if dir.join("bytecode_modules").exists() {
+                return Some(dir);
+            }
+        }
+        None
+    }
+
+    /// Discover all packages in the primary dataset.
+    pub fn discover_packages(&self, filter: Option<&str>) -> Result<Vec<PackageDir>> {
+        discover_packages(&self.search_paths[0], filter)
+    }
+}

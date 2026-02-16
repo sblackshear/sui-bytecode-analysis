@@ -52,12 +52,12 @@ constant_values::dof_mutate_const_key(p0: &mut Registry)
 constant_values::field_to_df_key(p0: &mut Container, p1: &mut Registry)
   writes:
     p0.key
-    p1.{_}
+    p1.{Env(p0.key)}
 
 constant_values::field_to_vec_index(p0: &mut Container, p1: &mut vector<u64>)
   writes:
     p0.index
-    p1[_]
+    p1[Env(p0.index)]
 
 constant_values::vec_mutate_field_const_index(p0: &mut vector<Point>)
   writes:
