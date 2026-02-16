@@ -29,6 +29,8 @@ pub mod object_metadata;
 pub mod package_diff;
 pub mod runner;
 pub mod stub_generator;
+pub mod taint_spec;
+pub mod trace;
 pub mod value;
 
 pub use bytecode_merger::BytecodeMerger;

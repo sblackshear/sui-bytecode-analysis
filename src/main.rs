@@ -8,9 +8,11 @@ use move_core_types::account_address::AccountAddress;
 use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
-    BytecodeTestRunner, StubGenerator, call_graph::CallGraph, corpus,
-    dataflow::analyses::write_set, dependency, display, entrypoints, graphql, native_models,
-    object_metadata, package_diff,
+    BytecodeTestRunner, StubGenerator,
+    call_graph::CallGraph,
+    corpus,
+    dataflow::analyses::{taint, write_set},
+    dependency, display, entrypoints, graphql, native_models, object_metadata, package_diff,
 };
 use sui_types::base_types::ObjectID;
 
@@ -76,6 +78,10 @@ enum Commands {
         /// Use intraprocedural analysis (default is interprocedural)
         #[arg(long)]
         intraprocedural: bool,
+
+        /// Run taint analysis (source-sink data flow tracking)
+        #[arg(long)]
+        taint: bool,
 
         /// Root directory of the sui-packages corpus for dependency resolution.
         /// When provided, transitive dependencies are resolved before analysis.
@@ -145,6 +151,7 @@ fn run_summarize_package(
     path: PathBuf,
     all_functions: bool,
     interprocedural: bool,
+    taint: bool,
     corpus_root: Option<PathBuf>,
     dataset: String,
 ) -> Result<()> {
@@ -357,6 +364,49 @@ fn run_summarize_package(
         }
     }
 
+    // ── Taint analysis ─────────────────────────────────────────────
+    if taint {
+        let mut taint_summaries = std::collections::BTreeMap::new();
+        for package in &stackless.packages {
+            for (module_name, module) in &package.modules {
+                for (func_name, func) in &module.functions {
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+                    let num_params = param_counts
+                        .get(&(module_name.to_string(), func_name.to_string()))
+                        .copied()
+                        .unwrap_or(0);
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: package.address,
+                        name: *module_name,
+                    };
+                    let is_entry = all_entrypoints.iter().any(|(m, f)| {
+                        m.name.as_str() == module_name.as_str() && f.as_str() == func_name.as_str()
+                    }) || func_name.as_str() == "init";
+                    let summary =
+                        taint::analyze(func, num_params, module_id.clone(), *func_name, is_entry);
+                    if !summary.reports.is_empty() {
+                        taint_summaries.insert((module_id, *func_name), summary);
+                    }
+                }
+            }
+        }
+
+        if !taint_summaries.is_empty() {
+            println!("\n=== Taint Flows ===");
+            for ((module_id, func_name), summary) in &taint_summaries {
+                println!("\n{}::{}:", module_id.name.as_str(), func_name.as_str());
+                for report in &summary.reports {
+                    println!("  {}", report);
+                }
+            }
+        } else {
+            println!("\n=== Taint Flows ===");
+            println!("  (no taint flows detected)");
+        }
+    }
+
     Ok(())
 }
 
@@ -542,9 +592,17 @@ fn main() -> Result<()> {
             path,
             all_functions,
             intraprocedural,
+            taint,
             corpus_root,
             dataset,
-        } => run_summarize_package(path, all_functions, !intraprocedural, corpus_root, dataset),
+        } => run_summarize_package(
+            path,
+            all_functions,
+            !intraprocedural,
+            taint,
+            corpus_root,
+            dataset,
+        ),
         Commands::SummarizeUpgrades {
             before,
             after,

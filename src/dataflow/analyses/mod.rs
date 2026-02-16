@@ -4,4 +4,5 @@
 pub mod base_state;
 pub mod liveness;
 pub mod reaching_defs;
+pub mod taint;
 pub mod write_set;
