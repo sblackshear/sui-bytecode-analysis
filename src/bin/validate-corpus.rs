@@ -53,9 +53,9 @@ struct Cli {
     #[arg(long)]
     filter: Option<String>,
 
-    /// Use interprocedural write-set analysis (omit for intraprocedural)
+    /// Use intraprocedural write-set analysis (default is interprocedural)
     #[arg(long)]
-    interprocedural: bool,
+    intraprocedural: bool,
 }
 
 // ── Call-graph serde types ──────────────────────────────────────────────────
@@ -430,7 +430,7 @@ fn main() -> Result<()> {
 
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
-    let interprocedural = cli.interprocedural;
+    let interprocedural = !cli.intraprocedural;
 
     packages.par_iter().for_each(|pkg| {
         let bytecode_dir = pkg.path.join("bytecode_modules");

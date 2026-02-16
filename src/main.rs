@@ -72,9 +72,9 @@ enum Commands {
         #[arg(long)]
         all_functions: bool,
 
-        /// Use interprocedural analysis for precise cross-function summaries
+        /// Use intraprocedural analysis (default is interprocedural)
         #[arg(long)]
-        interprocedural: bool,
+        intraprocedural: bool,
 
         /// Root directory of the sui-packages corpus for dependency resolution.
         /// When provided, transitive dependencies are resolved before analysis.
@@ -527,10 +527,10 @@ fn main() -> Result<()> {
         Commands::SummarizePackage {
             path,
             all_functions,
-            interprocedural,
+            intraprocedural,
             corpus_root,
             dataset,
-        } => run_summarize_package(path, all_functions, interprocedural, corpus_root, dataset),
+        } => run_summarize_package(path, all_functions, !intraprocedural, corpus_root, dataset),
         Commands::SummarizeUpgrades {
             before,
             after,
