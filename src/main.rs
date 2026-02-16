@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use move_binary_format::CompiledModule;
 use move_core_types::account_address::AccountAddress;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -211,15 +212,30 @@ fn run_summarize_package(
         }
     };
 
+    // Helper: find a compiled module by both address and name.
+    // Using name-only matching is incorrect when multiple framework packages
+    // define modules with the same name (e.g. std::address vs sui::address).
+    let all_compiled: Vec<&CompiledModule> = modules
+        .iter()
+        .chain(dependency::framework_modules())
+        .collect();
+    let find_compiled = |addr: &AccountAddress, module_name: &str| -> Option<&CompiledModule> {
+        all_compiled
+            .iter()
+            .find(|m: &&&CompiledModule| {
+                let self_handle = m.self_handle();
+                let m_addr = m.address_identifier_at(self_handle.address);
+                m_addr == addr && m.self_id().name().as_str() == module_name
+            })
+            .copied()
+    };
+
     // Build param counts for all functions (needed for both modes).
     let mut param_counts: std::collections::BTreeMap<(String, String), usize> =
         std::collections::BTreeMap::new();
     for package in &stackless.packages {
         for (module_name, module) in &package.modules {
-            let compiled_module = modules
-                .iter()
-                .chain(dependency::framework_modules())
-                .find(|m| m.self_id().name().as_str() == module_name.as_str());
+            let compiled_module = find_compiled(&package.address, module_name.as_str());
             if let Some(compiled_module) = compiled_module {
                 for (func_name, func) in &module.functions {
                     if func.basic_blocks.is_empty() {
@@ -287,10 +303,7 @@ fn run_summarize_package(
                     continue;
                 }
 
-                let compiled_module = modules
-                    .iter()
-                    .chain(dependency::framework_modules())
-                    .find(|m| m.self_id().name().as_str() == module_name.as_str())
+                let compiled_module = find_compiled(&package.address, module_name.as_str())
                     .unwrap_or_else(|| panic!("compiled module not found for {}", module_name));
 
                 let module_id = move_binary_format::normalized::ModuleId {

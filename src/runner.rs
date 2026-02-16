@@ -17,6 +17,7 @@ use move_compiler::{
 use move_core_types::language_storage::ModuleId;
 use move_coverage::coverage_map::{CoverageMap, output_map_to_file};
 use move_unit_test::test_runner::TestRunner;
+use move_unit_test::vm_test_setup::DefaultVMTestSetup;
 use std::io::Write;
 use std::{
     collections::BTreeMap,
@@ -230,8 +231,7 @@ impl BytecodeTestRunner {
             false,          // deterministic_generation
             trace_location, // trace_location
             execution_plan,
-            None, // native_function_table (use default)
-            None, // cost_table (use default)
+            DefaultVMTestSetup::legacy_default(),
         )?;
 
         if let Some(f) = filter {
