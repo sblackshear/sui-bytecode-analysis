@@ -21,7 +21,7 @@ use sui_bytecode_analysis::{
     call_graph::CallGraph,
     corpus::{Corpus, PackageDir, load_modules},
     dataflow::analyses::{liveness, reaching_defs, write_set},
-    dependency, entrypoints, object_metadata,
+    dependency, entrypoints, native_models, object_metadata,
 };
 
 #[derive(Parser)]
@@ -327,7 +327,13 @@ fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<Dat
     // Write-set analysis: interprocedural or per-function.
     if interprocedural {
         let call_graph = CallGraph::from_model(&model);
-        let _summaries = write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts);
+        let native_summaries = native_models::build_native_summaries();
+        let _summaries = write_set::analyze_interprocedural(
+            &stackless,
+            &call_graph,
+            &param_counts,
+            native_summaries,
+        );
     } else {
         for package in &stackless.packages {
             for (module_name, module) in &package.modules {

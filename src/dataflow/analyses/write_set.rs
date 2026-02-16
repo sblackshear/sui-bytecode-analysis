@@ -276,6 +276,10 @@ pub struct WriteSet<'a> {
     /// functions with entries in this map use `apply_summary` instead of
     /// conservative handling.
     summaries: Option<&'a BTreeMap<FunctionId, FunctionSummary>>,
+    /// The current SCC being analyzed (for recursive functions). Used to
+    /// suppress the debug assertion for missing summaries when the callee
+    /// is in the same SCC (its summary hasn't been computed yet).
+    current_scc: Option<&'a std::collections::BTreeSet<FunctionId>>,
 }
 
 impl<'a> WriteSet<'a> {
@@ -287,6 +291,7 @@ impl<'a> WriteSet<'a> {
             func_module,
             func_name,
             summaries: None,
+            current_scc: None,
         }
     }
 
@@ -302,6 +307,24 @@ impl<'a> WriteSet<'a> {
             func_module,
             func_name,
             summaries: Some(summaries),
+            current_scc: None,
+        }
+    }
+
+    pub fn with_summaries_and_scc(
+        func_module: normalized::ModuleId<Symbol>,
+        func_name: Symbol,
+        summaries: &'a BTreeMap<FunctionId, FunctionSummary>,
+        current_scc: &'a std::collections::BTreeSet<FunctionId>,
+    ) -> Self {
+        Self {
+            current_label: std::cell::Cell::new(0),
+            sui_addr: sui_addr(),
+            std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
+            func_module,
+            func_name,
+            summaries: Some(summaries),
+            current_scc: Some(current_scc),
         }
     }
 }
@@ -808,6 +831,18 @@ impl<'a> WriteSet<'a> {
 
         // ── Conservative fallback (intraprocedural or native functions) ──
 
+        // In interprocedural mode, every non-SCC callee should have a
+        // summary (either from its Move body or from native_models).
+        // Fire a debug assertion if we reach here unexpectedly.
+        debug_assert!(
+            self.summaries.is_none()
+                || self
+                    .current_scc
+                    .map_or(false, |scc| scc.contains(&callee_id)),
+            "Interprocedural mode: no summary for {:?}, and not in current SCC.",
+            callee_id
+        );
+
         // 1. Conservative write handling: for each &mut arg, assume the
         //    callee may write through it.  For by-value args, only record
         //    a write when the callee returns something (lhs is non-empty);
@@ -826,6 +861,16 @@ impl<'a> WriteSet<'a> {
         }
 
         // 2. Assign fresh CallReturn roots to each return register.
+        //    In interprocedural mode this should only happen for intra-SCC
+        //    calls whose summaries haven't been computed yet.
+        debug_assert!(
+            self.summaries.is_none()
+                || self
+                    .current_scc
+                    .map_or(false, |scc| scc.contains(&callee_id)),
+            "CallReturn created in interprocedural mode for non-SCC callee {:?}",
+            callee_id
+        );
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
             state
@@ -869,40 +914,53 @@ impl<'a> WriteSet<'a> {
                         }
                     }
                 }
-                // Return register: CallReturn root + FreshUID value.
+                // Return register: Pack root (freshly created at this call site)
+                // + FreshUID value.
                 let loc = BytecodeLoc {
                     module_id: self.func_module.clone(),
                     func_name: self.func_name,
                     label,
                     instr_idx: idx,
                 };
-                for (return_idx, r) in lhs.iter().enumerate() {
-                    let cr_root = Root::call_return(label, idx, return_idx);
-                    state
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+                if let Some(r) = lhs.first() {
+                    let pack_root = Root::pack(label, idx);
+                    state.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
                     state
                         .reg_values
                         .insert(r.name, Value::FreshUID(loc.clone()));
                 }
             }
 
-            // ── Pure identity accessors: propagate value from arg[0] ─
+            // ── Pure identity accessors: propagate aliases from arg[0] ─
             // These are all read-only field accesses in the Sui framework
             // that extract identity information from UID/ID values.
-            // None take &mut, none write anything.
+            // None take &mut, none write anything. The return IS the
+            // input structurally, so we propagate the alias set.
             "uid_to_inner" | "uid_as_inner" | "uid_to_address" | "uid_to_bytes"
             | "id_to_address" | "id_to_bytes" => {
                 let val = args
                     .first()
                     .map(|a| resolve_value(state, a))
                     .unwrap_or(Value::Unknown);
-                for (return_idx, r) in lhs.iter().enumerate() {
-                    let cr_root = Root::call_return(label, idx, return_idx);
-                    state
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
-                    state.reg_values.insert(r.name, val.clone());
+                let aliases = args
+                    .first()
+                    .map(|a| resolve_trivial(state, a))
+                    .unwrap_or_default();
+                if let Some(r) = lhs.first() {
+                    if aliases.is_empty() {
+                        // No aliases to propagate — use Pack root as fallback.
+                        let pack_root = Root::pack(label, idx);
+                        state.reg_aliases.insert(
+                            r.name,
+                            SetDomain::singleton(AccessPath::new_root(pack_root)),
+                        );
+                    } else {
+                        state.reg_aliases.insert(r.name, aliases);
+                    }
+                    state.reg_values.insert(r.name, val);
                 }
             }
 
@@ -1266,11 +1324,12 @@ fn apply_summary(
                 }
             }
         } else {
-            // No return value info — assign a fresh CallReturn root (conservative).
-            let cr_root = Root::call_return(label, idx, return_idx);
-            state
-                .reg_aliases
-                .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+            // No return value info — assign a fresh Pack root (conservative).
+            let pack_root = Root::pack(label, idx);
+            state.reg_aliases.insert(
+                r.name,
+                SetDomain::singleton(AccessPath::new_root(pack_root)),
+            );
             state.reg_values.insert(r.name, Value::Unknown);
         }
     }
@@ -1433,6 +1492,113 @@ pub fn analyze(
     }
 }
 
+/// Like [`analyze`], but additionally tracks the current SCC for the debug
+/// assertion on missing summaries.
+fn analyze_with_scc(
+    func: &Function,
+    num_params: usize,
+    module_id: normalized::ModuleId<Symbol>,
+    func_name: Symbol,
+    summaries: &BTreeMap<FunctionId, FunctionSummary>,
+    current_scc: &std::collections::BTreeSet<FunctionId>,
+) -> FunctionSummary {
+    let transfer = WriteSet::with_summaries_and_scc(module_id, func_name, summaries, current_scc);
+    let init = initial_state(num_params);
+
+    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use std::collections::VecDeque;
+
+    let fallthrough = compute_fallthrough_map(func);
+    let mut state_map: StateMap<WriteSetState> = StateMap::new();
+    let mut work_list = VecDeque::new();
+
+    let bottom = WriteSetState::default();
+    for &label in func.basic_blocks.keys() {
+        let pre = if label == func.entry_label {
+            init.clone()
+        } else {
+            bottom.clone()
+        };
+        state_map.insert(
+            label,
+            BlockState {
+                pre: pre.clone(),
+                post: pre,
+            },
+        );
+    }
+    work_list.push_back(func.entry_label);
+    for &label in func.basic_blocks.keys() {
+        if !work_list.contains(&label) {
+            work_list.push_back(label);
+        }
+    }
+
+    while let Some(label) = work_list.pop_front() {
+        transfer.current_label.set(label);
+        let pre = state_map[&label].pre.clone();
+        let block = &func.basic_blocks[&label];
+
+        let mut state = pre;
+        for (idx, instr) in block.instructions.iter().enumerate() {
+            transfer.execute(&mut state, instr, idx);
+        }
+        let post = state;
+
+        for succ in block_successors(block, fallthrough.get(&label).copied()) {
+            if let Some(succ_state) = state_map.get_mut(&succ) {
+                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
+                    work_list.push_back(succ);
+                }
+            }
+        }
+        state_map.get_mut(&label).unwrap().post = post;
+    }
+
+    let mut writes = AccessPathTrie::new();
+    let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
+    let mut return_values: Option<Vec<Value>> = None;
+
+    for (_label, bs) in &state_map {
+        writes.join(&bs.post.writes);
+        for (ownership, set) in &bs.post.ownership_flows {
+            match ownership_flows.get_mut(ownership) {
+                Some(my_set) => {
+                    my_set.join(set);
+                }
+                None => {
+                    ownership_flows.insert(*ownership, set.clone());
+                }
+            }
+        }
+    }
+
+    for (_label, block) in &func.basic_blocks {
+        if let Some(Instruction::Return(trivials)) = block.instructions.last() {
+            let post = &state_map[_label].post;
+            let values: Vec<Value> = trivials.iter().map(|t| resolve_value(post, t)).collect();
+            match &mut return_values {
+                None => {
+                    return_values = Some(values);
+                }
+                Some(existing) => {
+                    for (i, val) in values.into_iter().enumerate() {
+                        if i < existing.len() {
+                            existing[i].join(&val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    FunctionSummary {
+        writes,
+        ownership_flows,
+        return_values: return_values.unwrap_or_default(),
+    }
+}
+
 // =============================================================================
 // Interprocedural analysis driver
 
@@ -1445,6 +1611,10 @@ use move_stackless_bytecode_2::ast::StacklessBytecode;
 /// call graph in topological (bottom-up) order, and applies callee summaries
 /// at each call site. Returns the complete summary map.
 ///
+/// `native_summaries` provides hand-crafted summaries for native functions
+/// (those without Move bodies). These are used as seed summaries so that
+/// calls to native functions produce precise results.
+///
 /// For functions in mutually recursive SCCs, intra-SCC calls use conservative
 /// fallback since the callee summaries aren't yet available. This is a known
 /// precision limitation.
@@ -1452,6 +1622,7 @@ pub fn analyze_interprocedural(
     stackless: &StacklessBytecode,
     call_graph: &CallGraph,
     param_counts: &BTreeMap<(String, String), usize>,
+    native_summaries: BTreeMap<FunctionId, FunctionSummary>,
 ) -> BTreeMap<FunctionId, FunctionSummary> {
     // Build a lookup map from FunctionId → (&Function, num_params, module_id, func_name).
     let mut func_lookup: BTreeMap<
@@ -1480,7 +1651,7 @@ pub fn analyze_interprocedural(
         }
     }
 
-    let mut summaries: BTreeMap<FunctionId, FunctionSummary> = BTreeMap::new();
+    let mut summaries: BTreeMap<FunctionId, FunctionSummary> = native_summaries;
 
     for item in call_graph.topological_order() {
         match item {
@@ -1502,16 +1673,19 @@ pub fn analyze_interprocedural(
                 // For mutually recursive functions, analyze each with the
                 // summaries computed so far. Intra-SCC calls to functions
                 // not yet analyzed will use conservative fallback.
+                let scc_set: std::collections::BTreeSet<FunctionId> =
+                    scc.functions.iter().cloned().collect();
                 for func_id in &scc.functions {
                     if let Some(&(func, num_params, ref module_id, func_name)) =
                         func_lookup.get(func_id)
                     {
-                        let summary = analyze(
+                        let summary = analyze_with_scc(
                             func,
                             num_params,
                             module_id.clone(),
                             func_name,
-                            Some(&summaries),
+                            &summaries,
+                            &scc_set,
                         );
                         summaries.insert(func_id.clone(), summary);
                     }
