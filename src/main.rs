@@ -79,9 +79,9 @@ enum Commands {
         #[arg(long)]
         intraprocedural: bool,
 
-        /// Run taint analysis (source-sink data flow tracking)
+        /// Disable taint analysis (source-sink data flow tracking)
         #[arg(long)]
-        taint: bool,
+        no_taint: bool,
 
         /// Root directory of the sui-packages corpus for dependency resolution.
         /// When provided, transitive dependencies are resolved before analysis.
@@ -366,39 +366,54 @@ fn run_summarize_package(
 
     // ── Taint analysis ─────────────────────────────────────────────
     if taint {
-        let mut taint_summaries = std::collections::BTreeMap::new();
-        for package in &stackless.packages {
-            for (module_name, module) in &package.modules {
-                for (func_name, func) in &module.functions {
-                    if func.basic_blocks.is_empty() {
-                        continue;
-                    }
-                    let num_params = param_counts
-                        .get(&(module_name.to_string(), func_name.to_string()))
-                        .copied()
-                        .unwrap_or(0);
-                    let module_id = move_binary_format::normalized::ModuleId {
-                        address: package.address,
-                        name: *module_name,
-                    };
-                    let is_entry = all_entrypoints.iter().any(|(m, f)| {
-                        m.name.as_str() == module_name.as_str() && f.as_str() == func_name.as_str()
-                    }) || func_name.as_str() == "init";
-                    let summary =
-                        taint::analyze(func, num_params, module_id.clone(), *func_name, is_entry);
-                    if !summary.reports.is_empty() {
-                        taint_summaries.insert((module_id, *func_name), summary);
+        let taint_summaries = if interprocedural {
+            let call_graph = CallGraph::from_model(&model);
+            taint::analyze_taint_interprocedural(
+                &stackless,
+                &call_graph,
+                &param_counts,
+                &all_entrypoints,
+            )
+        } else {
+            let mut taint_summaries = std::collections::BTreeMap::new();
+            for package in &stackless.packages {
+                for (module_name, module) in &package.modules {
+                    for (func_name, func) in &module.functions {
+                        if func.basic_blocks.is_empty() {
+                            continue;
+                        }
+                        let num_params = param_counts
+                            .get(&(module_name.to_string(), func_name.to_string()))
+                            .copied()
+                            .unwrap_or(0);
+                        let module_id = move_binary_format::normalized::ModuleId {
+                            address: package.address,
+                            name: *module_name,
+                        };
+                        let func_id = (module_id.clone(), *func_name);
+                        let is_entry =
+                            all_entrypoints.contains(&func_id) || func_name.as_str() == "init";
+                        let summary =
+                            taint::analyze(func, num_params, module_id, *func_name, is_entry, None);
+                        taint_summaries.insert(func_id, summary);
                     }
                 }
             }
-        }
+            taint_summaries
+        };
 
-        if !taint_summaries.is_empty() {
+        // Display taint reports
+        let has_reports = taint_summaries.values().any(|s| !s.reports.is_empty());
+
+        if has_reports {
             println!("\n=== Taint Flows ===");
             for ((module_id, func_name), summary) in &taint_summaries {
+                if summary.reports.is_empty() {
+                    continue;
+                }
                 println!("\n{}::{}:", module_id.name.as_str(), func_name.as_str());
                 for report in &summary.reports {
-                    println!("  {}", report);
+                    println!("  {}", display::format_taint_report_pretty(report));
                 }
             }
         } else {
@@ -592,14 +607,14 @@ fn main() -> Result<()> {
             path,
             all_functions,
             intraprocedural,
-            taint,
+            no_taint,
             corpus_root,
             dataset,
         } => run_summarize_package(
             path,
             all_functions,
             !intraprocedural,
-            taint,
+            !no_taint,
             corpus_root,
             dataset,
         ),

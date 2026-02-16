@@ -212,6 +212,12 @@ impl Trace {
     /// Filters by [`should_report`] and checks that no sanitizer blocks
     /// the report.
     pub fn get_reports(&self) -> Vec<TaintReport> {
+        self.get_reports_at(None)
+    }
+
+    /// Get all reportable source-sink pairs, attaching the given access path
+    /// to each report as the `tainted_path`.
+    pub fn get_reports_at(&self, path: Option<&AccessPath>) -> Vec<TaintReport> {
         let mut reports = Vec::new();
         for source in self.sources.known.iter() {
             for sink in self.sinks.iter() {
@@ -220,6 +226,9 @@ impl Trace {
                         source: source.clone(),
                         sink: sink.clone(),
                         passthroughs: self.passthroughs.iter().cloned().collect(),
+                        tainted_path: path.cloned(),
+                        sink_arg_paths: Vec::new(),
+                        sink_arg_types: Vec::new(),
                     });
                 }
             }
@@ -266,26 +275,35 @@ impl fmt::Display for Trace {
 // TaintReport
 
 /// A single reportable taint flow: source → sink with passthroughs.
+///
+/// When generated eagerly at sink detection time, `sink_arg_paths` and
+/// `sink_arg_types` carry the full context (access paths and type names for
+/// each argument at the sink call site). Deferred reports (collected from the
+/// merged taint trie at the end of analysis) leave these empty.
 #[derive(Debug, Clone)]
 pub struct TaintReport {
     pub source: Source,
     pub sink: Sink,
     pub passthroughs: Vec<Passthrough>,
+    /// The access path at which this taint was observed in the trie.
+    /// For `TransferRecipient`, this is the recipient's path.
+    /// For `CoinSplit`, this is the amount's path.
+    pub tainted_path: Option<AccessPath>,
+    /// Access paths for each argument at the sink call site.
+    /// Populated by eager reporting; empty for deferred reports.
+    pub sink_arg_paths: Vec<Vec<AccessPath>>,
+    /// Type descriptions for each argument at the sink call site.
+    /// Populated by eager reporting; empty for deferred reports.
+    pub sink_arg_types: Vec<String>,
 }
 
 impl fmt::Display for TaintReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.source.kind)?;
-        if !self.passthroughs.is_empty() {
-            write!(f, " ~>")?;
-            for pt in &self.passthroughs {
-                write!(f, " via {}", pt.site)?;
-            }
-            write!(f, " ~>")?;
-        } else {
-            write!(f, " ~>")?;
-        }
-        write!(f, " {} at {}", self.sink.kind, self.sink.site)
+        write!(
+            f,
+            "{} ~> {} at {}",
+            self.source.kind, self.sink.kind, self.sink.site
+        )
     }
 }
 

@@ -38,6 +38,16 @@ The self-recursive call to `traverse` would ideally produce `p0.next.value` (and
 
 A fixpoint iteration over the SCC would recover this precision but adds complexity and risks non-termination without widening. The current approach is sound (never misses writes) but may over-approximate for recursive functions.
 
+## Taint analysis: worklist iteration limit
+
+The taint analysis worklist has a safety bound of `num_blocks * 50` iterations per function. This prevents non-termination on pathological functions where the `AccessPathTrie<Trace>` grows unboundedly across loop back-edges — for example, when a loop body creates new access paths (via dynamic field reads or vector borrows with loop-variant keys) that are not collapsed by widening.
+
+The write-set analysis avoids this problem because its `Tracked` leaf domain is a unit type that converges immediately on join. The taint `Trace` domain, however, accumulates sources, sinks, and passthroughs via set union, and when combined with trie paths that grow on each iteration, the fixpoint may not be reached.
+
+When the limit is hit, the analysis returns results based on the state computed so far. This is sound for over-approximation (no flows are invented) but may miss flows that would only appear after further iterations. In practice the limit is generous enough that well-behaved functions converge well within it; only a small number of corpus functions with deeply nested loops and dynamic field patterns hit the bound.
+
+The proper fix is to add widening to the taint trie (e.g., collapsing access paths with distinct dynamic-field keys into a wildcard after a threshold), matching what the write-set trie already does for vector indices.
+
 ## Interprocedural analysis: return value join
 
 When a function has multiple return paths that return different formals, the value join collapses the information:

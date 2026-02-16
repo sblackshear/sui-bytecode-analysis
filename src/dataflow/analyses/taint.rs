@@ -11,7 +11,8 @@
 //! (`is_entry`): entry function parameters are marked as
 //! [`SourceKind::EntryInput`] sources.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use move_binary_format::normalized;
@@ -21,8 +22,9 @@ use move_stackless_bytecode_2::ast::{
     DataOp, Function, Instruction, Label, RValue, RegId, Register, Trivial,
 };
 
-use crate::access_path::{AccessPath, Root};
+use crate::access_path::{AccessPath, Offset, Root};
 use crate::access_path_trie::AccessPathTrie;
+use crate::call_graph::{CallGraph, FunctionId, TopologicalItem};
 use crate::dataflow::analyses::base_state::{
     AliasSet, BaseState, base_assign_constant, base_assign_local, base_assign_primitive,
     base_assign_trivial, base_drop, base_field_borrow, base_freeze_ref, base_fresh_results,
@@ -32,10 +34,12 @@ use crate::dataflow::analyses::base_state::{
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, SetDomain};
 use crate::taint_spec::{
-    CallSite, SINK_SPECS, SOURCE_SPECS, Sink, Source, SourceKind, parse_spec_address,
+    CallSite, SINK_SPECS, SOURCE_SPECS, Sink, Source, SourceKind, parse_spec_address, should_report,
 };
 use crate::trace::{TaintReport, Trace};
 use crate::value::Value;
+
+use move_stackless_bytecode_2::ast::StacklessBytecode;
 
 // =============================================================================
 // TaintState
@@ -113,18 +117,27 @@ impl fmt::Display for TaintSummary {
 /// Handles alias/value tracking via base transfer functions, then propagates
 /// taint from source aliases to destination aliases. Detects sources and
 /// sinks at call sites.
-struct TaintTransfer {
+struct TaintTransfer<'a> {
     func_module: normalized::ModuleId<Symbol>,
     func_name: Symbol,
     current_label: Cell<Label>,
+    summaries: Option<&'a BTreeMap<FunctionId, TaintSummary>>,
+    /// Reports generated eagerly at sink detection time (with full arg context).
+    eager_reports: RefCell<Vec<TaintReport>>,
 }
 
-impl TaintTransfer {
-    fn new(module_id: normalized::ModuleId<Symbol>, func_name: Symbol) -> Self {
+impl<'a> TaintTransfer<'a> {
+    fn new(
+        module_id: normalized::ModuleId<Symbol>,
+        func_name: Symbol,
+        summaries: Option<&'a BTreeMap<FunctionId, TaintSummary>>,
+    ) -> Self {
         Self {
             func_module: module_id,
             func_name,
             current_label: Cell::new(0),
+            summaries,
+            eager_reports: RefCell::new(Vec::new()),
         }
     }
 
@@ -138,7 +151,7 @@ impl TaintTransfer {
     }
 }
 
-impl TransferFunctions for TaintTransfer {
+impl TransferFunctions for TaintTransfer<'_> {
     type State = TaintState;
     const BACKWARD: bool = false;
 
@@ -221,7 +234,7 @@ impl TransferFunctions for TaintTransfer {
     }
 }
 
-impl TaintTransfer {
+impl TaintTransfer<'_> {
     /// Handle DataOp instructions with taint propagation.
     fn handle_data_op(
         &self,
@@ -429,8 +442,8 @@ impl TaintTransfer {
                 match spec.return_index {
                     Some(ri) => {
                         if let Some(r) = lhs.get(ri) {
-                            // Need to do base handling first to get proper aliases
-                            self.handle_call_base(state, lhs, target, args, label, idx);
+                            // Handle base aliases (resolves dynamic field calls properly)
+                            self.handle_source_call_base(state, lhs, target, args, label, idx);
                             let dst_aliases = state
                                 .base
                                 .reg_aliases
@@ -448,7 +461,7 @@ impl TaintTransfer {
                         }
                     }
                     None => {
-                        self.handle_call_base(state, lhs, target, args, label, idx);
+                        self.handle_source_call_base(state, lhs, target, args, label, idx);
                         for r in lhs {
                             let dst_aliases = state
                                 .base
@@ -494,12 +507,36 @@ impl TaintTransfer {
                         site: site.clone(),
                         tainted_arg_indexes: tainted_indexes.clone(),
                     };
-                    // Add the sink to traces of all tainted args
+
+                    // Build arg context for eager reporting
+                    let (arg_paths, arg_type_strs) =
+                        build_sink_args(&state.base, args, &self.func_module.name);
+
+                    // Generate eager reports + add sink to traces
                     for &arg_idx in &tainted_indexes {
                         if let Some(arg) = args.get(arg_idx) {
                             let arg_aliases = resolve_trivial(&state.base, arg);
                             for ap in arg_aliases.iter() {
                                 if let Some(trace) = state.taint.get_access_path(ap) {
+                                    // Eager: report each source-sink pair now
+                                    for source in trace.sources.known.iter() {
+                                        if should_report(&source.kind, &sink.kind) {
+                                            self.eager_reports.borrow_mut().push(TaintReport {
+                                                source: source.clone(),
+                                                sink: sink.clone(),
+                                                passthroughs: trace
+                                                    .passthroughs
+                                                    .iter()
+                                                    .cloned()
+                                                    .collect(),
+                                                tainted_path: Some(ap.clone()),
+                                                sink_arg_paths: arg_paths.clone(),
+                                                sink_arg_types: arg_type_strs.clone(),
+                                            });
+                                        }
+                                    }
+
+                                    // Still add sink to trace for interprocedural composability
                                     let mut updated = trace.clone();
                                     updated.add_sink(sink.clone());
                                     state.taint.update_access_path(
@@ -512,6 +549,15 @@ impl TaintTransfer {
                         }
                     }
                 }
+            }
+        }
+
+        // ── Interprocedural: apply callee summary if available ──────
+        let callee_id: FunctionId = (target.0.clone(), target.1);
+        if let Some(summaries) = self.summaries {
+            if let Some(summary) = summaries.get(&callee_id) {
+                apply_taint_summary(state, summary, args, lhs, label, idx);
+                return;
             }
         }
 
@@ -550,6 +596,66 @@ impl TaintTransfer {
         }
     }
 
+    /// Handle base aliases for a source call. For `dynamic_field::borrow_mut`
+    /// and `dynamic_field::borrow`, resolves the return value to the parent's
+    /// dynamic child path (matching write-set analysis behaviour). Falls back
+    /// to `handle_call_base` for other source calls.
+    fn handle_source_call_base(
+        &self,
+        state: &mut TaintState,
+        lhs: &[Register],
+        target: &(normalized::ModuleId<Symbol>, Symbol),
+        args: &[Trivial],
+        label: Label,
+        idx: usize,
+    ) {
+        let sui_addr = parse_spec_address("0x2");
+        if target.0.address == sui_addr {
+            let is_dynamic = match target.0.name.as_str() {
+                "dynamic_field" => Some(true),
+                "dynamic_object_field" => Some(false),
+                _ => None,
+            };
+            if let Some(is_df) = is_dynamic {
+                let fn_name = target.1.as_str();
+                if fn_name == "borrow" || fn_name == "borrow_mut" {
+                    // Resolve key from arg 1
+                    let key_value = args
+                        .get(1)
+                        .map(|k| resolve_value(&state.base, k))
+                        .unwrap_or(Value::Unknown);
+                    let child_offset = if is_df {
+                        Offset::dynamic_field(key_value.clone())
+                    } else {
+                        Offset::dynamic_object_field(key_value.clone())
+                    };
+
+                    // Map UID arg aliases to parent dynamic child paths
+                    if let Some(uid_arg) = args.first() {
+                        let uid_aliases = resolve_trivial(&state.base, uid_arg);
+                        let parent_dynamic: AliasSet = uid_aliases
+                            .iter()
+                            .map(|ap| {
+                                let mut path = ap.to_parent_dynamic_child(child_offset.clone());
+                                if key_value.is_unknown() {
+                                    path.add_offset(Offset::wildcard());
+                                }
+                                path
+                            })
+                            .collect();
+                        if let Some(r) = lhs.first() {
+                            state.base.reg_aliases.insert(r.name, parent_dynamic);
+                            state.base.reg_values.insert(r.name, Value::Unknown);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        // Fall back to conservative handling
+        self.handle_call_base(state, lhs, target, args, label, idx);
+    }
+
     /// Conservative base handling for calls: update aliases/values for
     /// return registers using CallReturn roots.
     fn handle_call_base(
@@ -568,6 +674,149 @@ impl TaintTransfer {
                 .base
                 .reg_aliases
                 .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+            state.base.reg_values.insert(r.name, Value::Unknown);
+        }
+    }
+}
+
+// =============================================================================
+// Summary application
+
+/// Substitute a callee offset with caller argument values.
+fn substitute_offset(offset: &Offset, arg_values: &[Value]) -> Offset {
+    match offset {
+        Offset::Field(_) | Offset::Wildcard => offset.clone(),
+        Offset::VectorIndex(v) => Offset::VectorIndex(v.substitute(arg_values)),
+        Offset::DynamicField(v) => Offset::DynamicField(v.substitute(arg_values)),
+        Offset::DynamicObjectField(v) => Offset::DynamicObjectField(v.substitute(arg_values)),
+    }
+}
+
+/// Apply a callee's taint summary at a call site.
+///
+/// For each Formal(i)-rooted path in the callee summary:
+/// 1. Map Formal(i) to the caller's actual arg aliases
+/// 2. Substitute offsets with actual arg values
+/// 3. Resolve env sources against caller's taint state
+/// 4. Merge the resulting trace into the caller's taint
+fn apply_taint_summary(
+    state: &mut TaintState,
+    summary: &TaintSummary,
+    args: &[Trivial],
+    lhs: &[Register],
+    label: Label,
+    idx: usize,
+) {
+    let arg_aliases: Vec<AliasSet> = args
+        .iter()
+        .map(|a| resolve_trivial(&state.base, a))
+        .collect();
+    let arg_values: Vec<Value> = args.iter().map(|a| resolve_value(&state.base, a)).collect();
+
+    // 1. Propagate taint from callee's Formal-rooted paths to caller paths.
+    for (path, callee_trace) in summary.taint.iter_paths() {
+        match path.root() {
+            Root::Formal(i) => {
+                let formal_idx = *i;
+                if formal_idx >= arg_aliases.len() {
+                    continue;
+                }
+                let callee_offsets = path.offsets();
+
+                // Resolve env sources: for each env source Formal(j) in the
+                // callee trace, look up the caller's taint at arg j.
+                let mut resolved_trace = Trace::empty();
+                // Copy known sources from callee
+                resolved_trace
+                    .sources
+                    .known
+                    .join(&callee_trace.sources.known);
+                // Copy sinks from callee
+                resolved_trace.sinks.join(&callee_trace.sinks);
+                // Copy passthroughs from callee
+                resolved_trace.passthroughs.join(&callee_trace.passthroughs);
+                resolved_trace.sanitizers.join(&callee_trace.sanitizers);
+
+                // Resolve env sources: look up each referenced formal's taint
+                // in the caller state
+                for (env_path, _) in callee_trace.sources.env.iter_paths() {
+                    if let Root::Formal(env_idx) = env_path.root() {
+                        let env_formal = *env_idx;
+                        if env_formal < arg_aliases.len() {
+                            // Look up caller's taint for this arg
+                            for caller_alias in arg_aliases[env_formal].iter() {
+                                let mut lookup_path = caller_alias.clone();
+                                for offset in env_path.offsets() {
+                                    lookup_path.add_offset(substitute_offset(offset, &arg_values));
+                                }
+                                if let Some(caller_trace) =
+                                    state.taint.get_access_path(&lookup_path)
+                                {
+                                    // Pull caller's known sources into the resolved trace
+                                    resolved_trace
+                                        .sources
+                                        .known
+                                        .join(&caller_trace.sources.known);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if resolved_trace.is_empty() {
+                    continue;
+                }
+
+                // Map callee's Formal(i) to each caller alias for arg i
+                for caller_alias in arg_aliases[formal_idx].iter() {
+                    let mut new_path = caller_alias.clone();
+                    for offset in callee_offsets {
+                        new_path.add_offset(substitute_offset(offset, &arg_values));
+                    }
+                    state.taint.update_access_path(
+                        new_path.clone(),
+                        resolved_trace.clone(),
+                        false, // weak update at call sites
+                    );
+                }
+            }
+            _ => {
+                // Non-Formal roots (Pack, Local, CallReturn) — skip
+            }
+        }
+    }
+
+    // 2. Bind return values (same pattern as write-set).
+    for (return_idx, r) in lhs.iter().enumerate() {
+        if return_idx < summary.return_values.len() {
+            let callee_ret = &summary.return_values[return_idx];
+            let substituted = callee_ret.substitute(&arg_values);
+
+            match &substituted {
+                Value::Env(path) => {
+                    let path = path.clone();
+                    state
+                        .base
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(path.clone()));
+                    state.base.reg_values.insert(r.name, substituted);
+                    // Taint at the aliased path is already there from step 1
+                }
+                _ => {
+                    let pack_root = Root::pack(label, idx);
+                    state.base.reg_aliases.insert(
+                        r.name,
+                        SetDomain::singleton(AccessPath::new_root(pack_root)),
+                    );
+                    state.base.reg_values.insert(r.name, substituted);
+                }
+            }
+        } else {
+            let pack_root = Root::pack(label, idx);
+            state.base.reg_aliases.insert(
+                r.name,
+                SetDomain::singleton(AccessPath::new_root(pack_root)),
+            );
             state.base.reg_values.insert(r.name, Value::Unknown);
         }
     }
@@ -653,6 +902,46 @@ fn is_tainted(taint: &AccessPathTrie<Trace>, aliases: &AliasSet) -> bool {
 }
 
 // =============================================================================
+// Sink argument capture
+
+/// Capture the access paths and types of each argument at a sink call site.
+///
+/// Returns `(arg_paths, arg_type_strs)` for embedding into eager `TaintReport`s.
+fn build_sink_args(
+    base: &BaseState,
+    args: &[Trivial],
+    current_module: &Symbol,
+) -> (Vec<Vec<AccessPath>>, Vec<String>) {
+    let mut arg_paths = Vec::with_capacity(args.len());
+    let mut arg_type_strs = Vec::with_capacity(args.len());
+
+    for arg in args {
+        let aliases = resolve_trivial(base, arg);
+        let paths: Vec<AccessPath> = aliases.iter().cloned().collect();
+        arg_paths.push(paths);
+
+        let type_str = match arg {
+            Trivial::Register(r) => {
+                let ty = strip_references(&r.ty);
+                crate::display::format_type_for_display(ty, current_module.as_str())
+            }
+            Trivial::Immediate(_) => String::new(),
+        };
+        arg_type_strs.push(type_str);
+    }
+
+    (arg_paths, arg_type_strs)
+}
+
+/// Strip reference wrappers from a type to get the underlying value type.
+fn strip_references(ty: &normalized::Type<Symbol>) -> &normalized::Type<Symbol> {
+    match ty {
+        normalized::Type::Reference(_, inner) => strip_references(inner),
+        _ => ty,
+    }
+}
+
+// =============================================================================
 // Initial state
 
 /// Create the initial taint state for a function.
@@ -703,15 +992,17 @@ fn initial_taint_state(
 /// Run the taint analysis on a single function.
 ///
 /// If `is_entry` is true, all formal parameters are marked as entry input
-/// sources.
+/// sources. When `summaries` is `Some`, calls to functions with entries in
+/// the map use interprocedural summary application.
 pub fn analyze(
     func: &Function,
     num_params: usize,
     module_id: normalized::ModuleId<Symbol>,
     func_name: Symbol,
     is_entry: bool,
+    summaries: Option<&BTreeMap<FunctionId, TaintSummary>>,
 ) -> TaintSummary {
-    let transfer = TaintTransfer::new(module_id.clone(), func_name);
+    let transfer = TaintTransfer::new(module_id.clone(), func_name, summaries);
     let init = initial_taint_state(num_params, is_entry, &module_id, func_name);
 
     use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
@@ -743,7 +1034,17 @@ pub fn analyze(
         }
     }
 
+    // Safety bound: limit worklist iterations to prevent non-termination on
+    // pathological functions where the taint trie grows unboundedly in loops.
+    let max_iterations = func.basic_blocks.len() * 50;
+    let mut iterations = 0;
+
     while let Some(label) = work_list.pop_front() {
+        iterations += 1;
+        if iterations > max_iterations {
+            break;
+        }
+
         transfer.current_label.set(label);
         let pre = state_map[&label].pre.clone();
         let block = &func.basic_blocks[&label];
@@ -767,15 +1068,34 @@ pub fn analyze(
     // Extract summary: merge taint from all post-states
     let mut merged_taint = AccessPathTrie::new();
     let mut return_values: Option<Vec<Value>> = None;
-    let mut reports = Vec::new();
 
     for (_label, bs) in &state_map {
         merged_taint.join(&bs.post.taint);
     }
 
-    // Collect reports from merged taint
-    for (_path, trace) in merged_taint.iter_paths() {
-        reports.extend(trace.get_reports());
+    // Combine eager reports (with full sink-arg context) and deferred reports
+    // (from the merged taint trie). Dedup by (source.site, sink.site),
+    // preferring eager reports since they carry arg paths and types.
+    let eager_reports = transfer.eager_reports.into_inner();
+    let mut deferred_reports = Vec::new();
+    for (path, trace) in merged_taint.iter_paths() {
+        deferred_reports.extend(trace.get_reports_at(Some(&path)));
+    }
+
+    let mut seen: std::collections::BTreeSet<(CallSite, CallSite)> =
+        std::collections::BTreeSet::new();
+    let mut reports = Vec::new();
+    for report in eager_reports {
+        let key = (report.source.site.clone(), report.sink.site.clone());
+        if seen.insert(key) {
+            reports.push(report);
+        }
+    }
+    for report in deferred_reports {
+        let key = (report.source.site.clone(), report.sink.site.clone());
+        if seen.insert(key) {
+            reports.push(report);
+        }
     }
 
     // Extract return values
@@ -815,6 +1135,90 @@ pub fn analyze(
         return_values: return_values.unwrap_or_default(),
         reports,
     }
+}
+
+// =============================================================================
+// Interprocedural driver
+
+/// Run interprocedural taint analysis across all functions.
+///
+/// Processes functions in reverse topological order (callees before callers),
+/// applying callee summaries at call sites. Returns per-function taint
+/// summaries.
+pub fn analyze_taint_interprocedural(
+    stackless: &StacklessBytecode,
+    call_graph: &CallGraph,
+    param_counts: &BTreeMap<(String, String), usize>,
+    entry_functions: &std::collections::HashSet<FunctionId>,
+) -> BTreeMap<FunctionId, TaintSummary> {
+    // Build lookup map: FunctionId → (&Function, num_params, module_id, func_name, is_entry)
+    let mut func_lookup: BTreeMap<
+        FunctionId,
+        (&Function, usize, normalized::ModuleId<Symbol>, Symbol, bool),
+    > = BTreeMap::new();
+
+    for package in &stackless.packages {
+        for (module_name, module) in &package.modules {
+            for (func_name, func) in &module.functions {
+                if func.basic_blocks.is_empty() {
+                    continue;
+                }
+                let module_id = normalized::ModuleId {
+                    address: package.address,
+                    name: *module_name,
+                };
+                let func_id: FunctionId = (module_id.clone(), *func_name);
+                let num_params = *param_counts
+                    .get(&(module_name.to_string(), func_name.to_string()))
+                    .unwrap_or(&0);
+                let is_entry = entry_functions.contains(&func_id) || func_name.as_str() == "init";
+                func_lookup.insert(func_id, (func, num_params, module_id, *func_name, is_entry));
+            }
+        }
+    }
+
+    let mut summaries: BTreeMap<FunctionId, TaintSummary> = BTreeMap::new();
+
+    for item in call_graph.topological_order() {
+        match item {
+            TopologicalItem::Single(func_id) => {
+                if let Some(&(func, num_params, ref module_id, func_name, is_entry)) =
+                    func_lookup.get(&func_id)
+                {
+                    let summary = analyze(
+                        func,
+                        num_params,
+                        module_id.clone(),
+                        func_name,
+                        is_entry,
+                        Some(&summaries),
+                    );
+                    summaries.insert(func_id, summary);
+                }
+            }
+            TopologicalItem::Recursive(scc) => {
+                // For mutually recursive functions, analyze each with summaries
+                // computed so far. Intra-SCC calls use conservative fallback.
+                for func_id in &scc.functions {
+                    if let Some(&(func, num_params, ref module_id, func_name, is_entry)) =
+                        func_lookup.get(func_id)
+                    {
+                        let summary = analyze(
+                            func,
+                            num_params,
+                            module_id.clone(),
+                            func_name,
+                            is_entry,
+                            Some(&summaries),
+                        );
+                        summaries.insert(func_id.clone(), summary);
+                    }
+                }
+            }
+        }
+    }
+
+    summaries
 }
 
 // =============================================================================
@@ -998,7 +1402,7 @@ mod tests {
             0,
         );
 
-        let summary = analyze(&func, 2, test_module_id(), sym("test"), true);
+        let summary = analyze(&func, 2, test_module_id(), sym("test"), true, None);
         // Should produce a report: EntryInput -> TransferRecipient
         assert!(
             !summary.reports.is_empty(),
@@ -1045,7 +1449,7 @@ mod tests {
             0,
         );
 
-        let summary = analyze(&func, 2, test_module_id(), sym("test"), false);
+        let summary = analyze(&func, 2, test_module_id(), sym("test"), false, None);
         // Non-entry: should NOT produce reports (only env sources)
         assert!(
             summary.reports.is_empty(),
@@ -1083,7 +1487,7 @@ mod tests {
             0,
         );
 
-        let summary = analyze(&func, 1, test_module_id(), sym("test"), true);
+        let summary = analyze(&func, 1, test_module_id(), sym("test"), true, None);
         // The summary taint should contain Formal(0) paths
         let formal0 = AccessPath::new_root(Root::formal(0));
         let formal0_balance = AccessPath::new(Root::formal(0), vec![Offset::field(sym("balance"))]);
@@ -1117,7 +1521,7 @@ mod tests {
             0,
         );
 
-        let summary = analyze(&func, 1, test_module_id(), sym("test"), true);
+        let summary = analyze(&func, 1, test_module_id(), sym("test"), true, None);
         // Constant assignment should not produce taint beyond the formal
         // The formal itself is tainted but the constant register is not
         assert!(summary.reports.is_empty());

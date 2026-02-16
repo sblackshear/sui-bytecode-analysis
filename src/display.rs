@@ -15,6 +15,8 @@ use move_symbol_pool::Symbol;
 
 use crate::access_path::{AccessPath, Offset, Root};
 use crate::dataflow::analyses::write_set::FunctionSummary;
+use crate::taint_spec::SinkKind;
+use crate::trace::TaintReport;
 use crate::value::Value;
 
 // =============================================================================
@@ -57,7 +59,15 @@ fn format_offset_pretty(out: &mut String, offset: &Offset) {
 fn format_value_pretty(value: &Value) -> String {
     match value {
         Value::Constant(c) => format!("{}", c),
-        Value::Env(path) => format!("Env({})", format_path_pretty(path)),
+        Value::Env(path) => {
+            // For simple Env(Formal(i)) references, show just the path
+            // (e.g., "p1" instead of "Env(p1)") for readability.
+            if path.offsets().is_empty() {
+                format_path_pretty(path)
+            } else {
+                format!("Env({})", format_path_pretty(path))
+            }
+        }
         Value::FreshUID(_) => "@UID".to_string(),
         Value::Record(map) => {
             if map.is_empty() {
@@ -310,4 +320,132 @@ pub fn format_summary_pretty(
     }
 
     out
+}
+
+// =============================================================================
+// Taint report formatting
+
+/// Format a taint report with access-path-level detail.
+///
+/// Eager reports carry `sink_arg_paths`/`sink_arg_types` and produce rich
+/// output like `p0.balance (Coin<SUI>) transferred to p1 [EntryInput]`.
+/// Deferred reports (empty arg context) fall back to the simple format.
+pub fn format_taint_report_pretty(report: &TaintReport) -> String {
+    if !report.sink_arg_paths.is_empty() {
+        if let Some(s) = format_with_detail(report) {
+            return s;
+        }
+    }
+    // Fallback: simple format
+    format!("{}", report)
+}
+
+/// Try to format a report using its embedded sink-arg context. Returns `None`
+/// if the sink kind doesn't have a rich formatter.
+fn format_with_detail(report: &TaintReport) -> Option<String> {
+    match &report.sink.kind {
+        SinkKind::TransferRecipient => format_transfer_report(report),
+        SinkKind::FreezeObject => format_freeze_share_report(report, "frozen"),
+        SinkKind::ShareObject => format_freeze_share_report(report, "shared"),
+        SinkKind::CoinSplit => format_coin_split_report(report),
+        _ => None,
+    }
+}
+
+/// Format: `<object> (<type>) transferred to <recipient> [source]`
+fn format_transfer_report(report: &TaintReport) -> Option<String> {
+    // TransferRecipient: arg 0 = object, arg 1 = recipient
+    let object_desc = format_arg_description(report, 0);
+    let recipient_desc = format_tainted_path_or_arg(report, 1);
+
+    Some(format!(
+        "{} transferred to {} [{}]",
+        object_desc, recipient_desc, report.source.kind,
+    ))
+}
+
+/// Format: `<object> (<type>) frozen/shared [source]`
+fn format_freeze_share_report(report: &TaintReport, verb: &str) -> Option<String> {
+    let object_desc = format_arg_description(report, 0);
+
+    Some(format!("{} {} [{}]", object_desc, verb, report.source.kind,))
+}
+
+/// Format: `<coin> (<type>) split with tainted amount <amount_path> [source]`
+fn format_coin_split_report(report: &TaintReport) -> Option<String> {
+    let coin_desc = format_arg_description(report, 0);
+    let amount_desc = format_tainted_path_or_arg(report, 1);
+
+    Some(format!(
+        "{} split with tainted amount {} [{}]",
+        coin_desc, amount_desc, report.source.kind,
+    ))
+}
+
+/// Format an argument's description: `<path> (<type>)` or `<type> (created)`.
+fn format_arg_description(report: &TaintReport, arg_idx: usize) -> String {
+    let type_str = report
+        .sink_arg_types
+        .get(arg_idx)
+        .cloned()
+        .unwrap_or_default();
+
+    let paths = report.sink_arg_paths.get(arg_idx);
+
+    // Pick the best path: prefer Formal-rooted, then Pack, then first available
+    let best_path = paths.and_then(|ps| {
+        ps.iter()
+            .find(|p| p.root().is_formal())
+            .or_else(|| ps.first())
+    });
+
+    match best_path {
+        Some(path) if path.root().is_formal() => {
+            let pretty = format_path_pretty(path);
+            if type_str.is_empty() {
+                pretty
+            } else {
+                format!("{} ({})", pretty, type_str)
+            }
+        }
+        Some(path) if path.root().is_pack() => {
+            if type_str.is_empty() {
+                "(created)".to_string()
+            } else {
+                format!("{} (created)", type_str)
+            }
+        }
+        _ => {
+            if type_str.is_empty() {
+                "?".to_string()
+            } else {
+                type_str
+            }
+        }
+    }
+}
+
+/// Use the `tainted_path` from the report if available, otherwise fall back
+/// to the report's `sink_arg_paths` for the given arg.
+fn format_tainted_path_or_arg(report: &TaintReport, arg_idx: usize) -> String {
+    // Prefer tainted_path from the report (it's the path in the taint trie
+    // where the report was collected, which corresponds to the tainted arg)
+    if let Some(path) = &report.tainted_path {
+        if path.root().is_formal() {
+            return format_path_pretty(path);
+        }
+    }
+
+    // Fall back to report's arg paths
+    let paths = report.sink_arg_paths.get(arg_idx);
+    let best_path = paths.and_then(|ps| {
+        ps.iter()
+            .find(|p| p.root().is_formal())
+            .or_else(|| ps.first())
+    });
+
+    match best_path {
+        Some(path) => format_path_pretty(path),
+        None => "?".to_string(),
+    }
 }
