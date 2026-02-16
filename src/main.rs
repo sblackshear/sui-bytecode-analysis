@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
     BytecodeTestRunner, StubGenerator, call_graph::CallGraph, corpus,
-    dataflow::analyses::write_set, dependency, display, entrypoints, graphql, object_metadata,
-    package_diff,
+    dataflow::analyses::write_set, dependency, display, entrypoints, graphql, native_models,
+    object_metadata, package_diff,
 };
 use sui_types::base_types::ObjectID;
 
@@ -256,7 +256,8 @@ fn run_summarize_package(
     // Run analysis (interprocedural or per-function).
     let summaries = if interprocedural {
         let call_graph = CallGraph::from_model(&model);
-        write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts)
+        let native_summaries = native_models::build_native_summaries();
+        write_set::analyze_interprocedural(&stackless, &call_graph, &param_counts, native_summaries)
     } else {
         // Intraprocedural: analyze each function independently.
         let mut summaries = std::collections::BTreeMap::new();

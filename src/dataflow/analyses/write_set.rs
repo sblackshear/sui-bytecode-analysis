@@ -276,6 +276,10 @@ pub struct WriteSet<'a> {
     /// functions with entries in this map use `apply_summary` instead of
     /// conservative handling.
     summaries: Option<&'a BTreeMap<FunctionId, FunctionSummary>>,
+    /// The current SCC being analyzed (for recursive functions). Used to
+    /// suppress the debug assertion for missing summaries when the callee
+    /// is in the same SCC (its summary hasn't been computed yet).
+    current_scc: Option<&'a std::collections::BTreeSet<FunctionId>>,
 }
 
 impl<'a> WriteSet<'a> {
@@ -287,6 +291,7 @@ impl<'a> WriteSet<'a> {
             func_module,
             func_name,
             summaries: None,
+            current_scc: None,
         }
     }
 
@@ -302,6 +307,24 @@ impl<'a> WriteSet<'a> {
             func_module,
             func_name,
             summaries: Some(summaries),
+            current_scc: None,
+        }
+    }
+
+    pub fn with_summaries_and_scc(
+        func_module: normalized::ModuleId<Symbol>,
+        func_name: Symbol,
+        summaries: &'a BTreeMap<FunctionId, FunctionSummary>,
+        current_scc: &'a std::collections::BTreeSet<FunctionId>,
+    ) -> Self {
+        Self {
+            current_label: std::cell::Cell::new(0),
+            sui_addr: sui_addr(),
+            std_addr: AccountAddress::from_hex_literal("0x1").unwrap(),
+            func_module,
+            func_name,
+            summaries: Some(summaries),
+            current_scc: Some(current_scc),
         }
     }
 }
@@ -808,6 +831,18 @@ impl<'a> WriteSet<'a> {
 
         // ── Conservative fallback (intraprocedural or native functions) ──
 
+        // In interprocedural mode, every non-SCC callee should have a
+        // summary (either from its Move body or from native_models).
+        // Fire a debug assertion if we reach here unexpectedly.
+        debug_assert!(
+            self.summaries.is_none()
+                || self
+                    .current_scc
+                    .map_or(false, |scc| scc.contains(&callee_id)),
+            "Interprocedural mode: no summary for {:?}, and not in current SCC.",
+            callee_id
+        );
+
         // 1. Conservative write handling: for each &mut arg, assume the
         //    callee may write through it.  For by-value args, only record
         //    a write when the callee returns something (lhs is non-empty);
@@ -826,6 +861,16 @@ impl<'a> WriteSet<'a> {
         }
 
         // 2. Assign fresh CallReturn roots to each return register.
+        //    In interprocedural mode this should only happen for intra-SCC
+        //    calls whose summaries haven't been computed yet.
+        debug_assert!(
+            self.summaries.is_none()
+                || self
+                    .current_scc
+                    .map_or(false, |scc| scc.contains(&callee_id)),
+            "CallReturn created in interprocedural mode for non-SCC callee {:?}",
+            callee_id
+        );
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
             state
@@ -1279,11 +1324,12 @@ fn apply_summary(
                 }
             }
         } else {
-            // No return value info — assign a fresh CallReturn root (conservative).
-            let cr_root = Root::call_return(label, idx, return_idx);
-            state
-                .reg_aliases
-                .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
+            // No return value info — assign a fresh Pack root (conservative).
+            let pack_root = Root::pack(label, idx);
+            state.reg_aliases.insert(
+                r.name,
+                SetDomain::singleton(AccessPath::new_root(pack_root)),
+            );
             state.reg_values.insert(r.name, Value::Unknown);
         }
     }
@@ -1640,96 +1686,6 @@ pub fn analyze_interprocedural(
                             func_name,
                             &summaries,
                             &scc_set,
-                        );
-                        summaries.insert(func_id.clone(), summary);
-                    }
-                }
-            }
-        }
-    }
-
-    summaries
-}
-
-// =============================================================================
-// Interprocedural analysis driver
-
-use crate::call_graph::{CallGraph, TopologicalItem};
-use move_stackless_bytecode_2::ast::StacklessBytecode;
-
-/// Run interprocedural write-set analysis on all functions in the package.
-///
-/// Builds a lookup map from `FunctionId` to function bodies, iterates the
-/// call graph in topological (bottom-up) order, and applies callee summaries
-/// at each call site. Returns the complete summary map.
-///
-/// For functions in mutually recursive SCCs, intra-SCC calls use conservative
-/// fallback since the callee summaries aren't yet available. This is a known
-/// precision limitation.
-pub fn analyze_interprocedural(
-    stackless: &StacklessBytecode,
-    call_graph: &CallGraph,
-    param_counts: &BTreeMap<(String, String), usize>,
-) -> BTreeMap<FunctionId, FunctionSummary> {
-    // Build a lookup map from FunctionId → (&Function, num_params, module_id, func_name).
-    let mut func_lookup: BTreeMap<
-        FunctionId,
-        (&Function, usize, normalized::ModuleId<Symbol>, Symbol),
-    > = BTreeMap::new();
-
-    for package in &stackless.packages {
-        for (module_name, module) in &package.modules {
-            for (func_name, func) in &module.functions {
-                if func.basic_blocks.is_empty() {
-                    continue;
-                }
-                let module_id = normalized::ModuleId {
-                    address: package.address,
-                    name: *module_name,
-                };
-                let func_id: FunctionId = (module_id.clone(), *func_name);
-                let num_params = *param_counts
-                    .get(&(module_name.to_string(), func_name.to_string()))
-                    .unwrap_or_else(|| {
-                        panic!("param count not found for {}::{}", module_name, func_name)
-                    });
-                func_lookup.insert(func_id, (func, num_params, module_id, *func_name));
-            }
-        }
-    }
-
-    let mut summaries: BTreeMap<FunctionId, FunctionSummary> = BTreeMap::new();
-
-    for item in call_graph.topological_order() {
-        match item {
-            TopologicalItem::Single(func_id) => {
-                if let Some(&(func, num_params, ref module_id, func_name)) =
-                    func_lookup.get(&func_id)
-                {
-                    let summary = analyze(
-                        func,
-                        num_params,
-                        module_id.clone(),
-                        func_name,
-                        Some(&summaries),
-                    );
-                    summaries.insert(func_id, summary);
-                }
-            }
-            TopologicalItem::Recursive(scc) => {
-                // For mutually recursive functions, analyze each with the
-                // summaries computed so far. Intra-SCC calls to functions
-                // not yet analyzed will use conservative fallback.
-                for func_id in &scc.functions {
-                    if let Some(&(func, num_params, ref module_id, func_name)) =
-                        func_lookup.get(func_id)
-                    {
-                        let summary = analyze(
-                            func,
-                            num_params,
-                            module_id.clone(),
-                            func_name,
-                            Some(&summaries),
                         );
                         summaries.insert(func_id.clone(), summary);
                     }

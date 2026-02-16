@@ -200,7 +200,9 @@ fn test_write_set_interprocedural() {
         }
     }
 
-    let summaries = write_set::analyze_interprocedural(&bytecode, &call_graph, &param_counts);
+    let native_summaries = sui_bytecode_analysis::native_models::build_native_summaries();
+    let summaries =
+        write_set::analyze_interprocedural(&bytecode, &call_graph, &param_counts, native_summaries);
 
     let output = format_module_interprocedural(&bytecode, &modules, "interprocedural", &summaries);
     if !output.is_empty() {
