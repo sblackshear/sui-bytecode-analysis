@@ -5,7 +5,7 @@
 //! dataflow analyses on mainnet packages.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -81,22 +81,28 @@ enum CallGraphResult {
     NoReference,
 }
 
-fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, CallGraph)> {
+fn extract_call_graph(
+    modules: &[CompiledModule],
+    pkg_addrs: &BTreeSet<AccountAddress>,
+) -> Result<(PackageCallGraph, CallGraph)> {
     let model = dependency::build_model(modules);
 
     let mut module_graphs: Vec<ModuleCallGraph> = Vec::new();
-    let mut package_id_str = None;
 
     for module in model.modules() {
         let module_id = module.id();
-        let module_name = module.name().as_str().to_owned();
 
-        if package_id_str.is_none() {
-            package_id_str = Some(format!(
-                "0x{}",
-                module_id.address.to_canonical_string(false)
-            ));
+        // Only include modules belonging to the target package; dependency
+        // modules are loaded for cross-package call resolution but should
+        // not appear as top-level entries in the call graph.  We use the
+        // set of self-addresses from the package's own bytecode rather than
+        // the on-chain package ID because upgraded packages keep their
+        // original address in the bytecode.
+        if !pkg_addrs.contains(&module_id.address) {
+            continue;
         }
+
+        let module_name = module.name().as_str().to_owned();
 
         let mut call_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -126,7 +132,11 @@ fn extract_call_graph(modules: &[CompiledModule]) -> Result<(PackageCallGraph, C
 
     module_graphs.sort_by(|a, b| a.module_name.cmp(&b.module_name));
 
-    let pkg_id = package_id_str.unwrap_or_default();
+    let pkg_id = pkg_addrs
+        .iter()
+        .next()
+        .map(|a| format!("0x{}", a.to_canonical_string(false)))
+        .unwrap_or_default();
     let call_graph = CallGraph::from_model(&model);
 
     Ok((
@@ -205,12 +215,14 @@ fn compare_call_graphs(expected: &PackageCallGraph, actual: &PackageCallGraph) -
 fn run_call_graphs(
     pkg: &PackageDir,
     modules: &[CompiledModule],
+    pkg_addrs: &BTreeSet<AccountAddress>,
     generate: bool,
     output_dir: Option<&Path>,
 ) -> Result<CallGraphResult> {
-    let (mut actual, _call_graph) = extract_call_graph(modules)?;
+    let (mut actual, _call_graph) = extract_call_graph(modules, pkg_addrs)?;
 
-    // Override with the canonical package ID from directory structure.
+    // Override with the canonical package ID from directory structure
+    // (may differ from the bytecode self-address for upgraded packages).
     actual.package_id = pkg.package_id.clone();
 
     if generate {
@@ -449,11 +461,23 @@ fn main() -> Result<()> {
             return;
         }
 
+        // Collect the self-addresses used by this package's own bytecode.
+        // For upgraded packages these may differ from the on-chain package ID.
+        let pkg_addrs: BTreeSet<AccountAddress> = modules
+            .iter()
+            .map(|m| *m.address_identifier_at(m.self_handle().address))
+            .collect();
+
         // Resolve transitive dependencies and load all modules.
+        let target_addr = match AccountAddress::from_hex_literal(&pkg.package_id) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("ERROR [address] {}: {e:#}", pkg.package_id);
+                return;
+            }
+        };
         let modules = match (|| -> Result<Vec<CompiledModule>> {
-            let addr = AccountAddress::from_hex_literal(&pkg.package_id)
-                .map_err(|e| anyhow::anyhow!("bad address {}: {e}", pkg.package_id))?;
-            let closure = dependency::transitive_closure(addr, &corpus, false)?;
+            let closure = dependency::transitive_closure(target_addr, &corpus, false)?;
             dependency::load_closure_modules(&closure, &corpus)
         })() {
             Ok(m) if !m.is_empty() => m,
@@ -478,7 +502,7 @@ fn main() -> Result<()> {
 
         // Call-graph analysis.
         if run_call_graph_analysis {
-            match run_call_graphs(pkg, &modules, generate, output_dir) {
+            match run_call_graphs(pkg, &modules, &pkg_addrs, generate, output_dir) {
                 Ok(CallGraphResult::Pass | CallGraphResult::NoReference) => {
                     cg_pass.fetch_add(1, Ordering::Relaxed);
                 }
