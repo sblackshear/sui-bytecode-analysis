@@ -93,6 +93,8 @@ pub struct TaintSummary {
     pub return_values: Vec<Value>,
     /// Reports collected during analysis of this function.
     pub reports: Vec<TaintReport>,
+    /// Number of worklist iterations the analysis required.
+    pub iterations: usize,
 }
 
 impl fmt::Display for TaintSummary {
@@ -1134,6 +1136,7 @@ pub fn analyze(
         taint: summary_taint,
         return_values: return_values.unwrap_or_default(),
         reports,
+        iterations,
     }
 }
 

@@ -131,6 +131,17 @@ impl<T: AbstractDomain + Clone> AbstractDomain for TrieNode<T> {
                     changed = changed.combine(my_child.join(other_child));
                 }
                 None => {
+                    // If an unknown-keyed sibling of the same kind already exists,
+                    // merge into it instead of inserting a concrete key that
+                    // widening would immediately collapse.
+                    if let Some(unknown_key) = offset.with_unknown_value() {
+                        if *offset != unknown_key {
+                            if let Some(unknown_sibling) = self.children.get_mut(&unknown_key) {
+                                changed = changed.combine(unknown_sibling.join(other_child));
+                                continue;
+                            }
+                        }
+                    }
                     self.children.insert(offset.clone(), other_child.clone());
                     changed = JoinResult::Changed;
                 }
@@ -161,17 +172,17 @@ impl<T: AbstractDomain + Clone> AbstractDomain for TrieNode<T> {
                         merged.join(&child);
                     }
                 }
-                // Merge with any existing Unknown-keyed child (if one of the
-                // collapsed children already was Unknown).
+                // Re-insert the merged child under the unknown key.
+                // Track whether the widening actually changed content.
                 match self.children.get_mut(&unknown_key) {
                     Some(existing) => {
-                        existing.join(&merged);
+                        changed = changed.combine(existing.join(&merged));
                     }
                     None => {
                         self.children.insert(unknown_key, merged);
+                        changed = JoinResult::Changed;
                     }
                 }
-                changed = JoinResult::Changed;
             }
         }
         changed
@@ -820,5 +831,46 @@ mod tests {
         // Vector indices should be widened.
         let widened = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
         assert!(trie1.get_access_path(&widened).is_some());
+    }
+
+    #[test]
+    fn test_widening_subsumes_concrete_after_unknown_exists() {
+        use crate::value::Value;
+
+        // Create a trie with Formal(0)[_].left (already widened).
+        let mut trie1 = AccessPathTrie::new();
+        let widened_ap = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index_unknown(), Offset::field(sym("left"))],
+        );
+        trie1.update_access_path(widened_ap.clone(), Val(1), true);
+
+        // Create a trie with Formal(0)[Env(Formal(0).right)].left (concrete key).
+        let concrete_key = Value::Env(AccessPath::new(
+            Root::formal(0),
+            vec![Offset::field(sym("right"))],
+        ));
+        let mut trie2 = AccessPathTrie::new();
+        let concrete_ap = AccessPath::new(
+            Root::formal(0),
+            vec![
+                Offset::vector_index(concrete_key),
+                Offset::field(sym("left")),
+            ],
+        );
+        trie2.update_access_path(concrete_ap, Val(1), true);
+
+        // Joining should report Unchanged — the concrete key is subsumed by [_].
+        let result = trie1.join(&trie2);
+        assert_eq!(
+            result,
+            JoinResult::Unchanged,
+            "Concrete key should be subsumed by existing unknown sibling"
+        );
+
+        // The trie should still have exactly one VectorIndex child (the unknown one).
+        let node = trie1.roots().get(&Root::formal(0)).unwrap();
+        assert_eq!(node.children().len(), 1);
+        assert!(trie1.get_access_path(&widened_ap).is_some());
     }
 }
