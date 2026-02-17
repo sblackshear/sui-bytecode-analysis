@@ -14,7 +14,7 @@ use move_binary_format::normalized;
 use move_symbol_pool::Symbol;
 
 use crate::access_path::{AccessPath, Offset, Root};
-use crate::dataflow::analyses::write_set::FunctionSummary;
+use crate::dataflow::analyses::write_set::{FunctionSummary, Guard};
 use crate::taint_spec::SinkKind;
 use crate::trace::TaintReport;
 use crate::value::{BoolExp, Value};
@@ -110,6 +110,28 @@ fn format_bool_exp_pretty(b: &BoolExp) -> String {
             )
         }
         BoolExp::Not(e) => format!("(!{})", format_bool_exp_pretty(e)),
+    }
+}
+
+/// Pretty-format a guard's conditions.
+///
+/// - Unconditional → should not be called (caller checks `is_unconditional()`)
+/// - Fully known: `(clause1 && clause2)`
+/// - Unknown only: `<unknown>`
+/// - Mixed: `(clause1 && <unknown>)`
+fn format_guard_pretty(guard: &Guard) -> String {
+    let mut parts: Vec<String> = guard
+        .clauses
+        .iter()
+        .map(|b| format_bool_exp_pretty(b))
+        .collect();
+    if guard.has_unknown {
+        parts.push("<unknown>".to_string());
+    }
+    if parts.len() == 1 {
+        parts.into_iter().next().unwrap()
+    } else {
+        format!("({})", parts.join(" && "))
     }
 }
 
@@ -315,8 +337,13 @@ pub fn format_summary_pretty(
 
     if !formal_writes.is_empty() {
         writeln!(out, "  writes:").unwrap();
-        for (path, _) in formal_writes {
-            writeln!(out, "    {}", format_path_pretty(&path)).unwrap();
+        for (path, guard) in formal_writes {
+            let path_str = format_path_pretty(&path);
+            if guard.is_unconditional() {
+                writeln!(out, "    {}", path_str).unwrap();
+            } else {
+                writeln!(out, "    {} when {}", path_str, format_guard_pretty(guard)).unwrap();
+            }
         }
     }
 

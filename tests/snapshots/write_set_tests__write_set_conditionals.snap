@@ -8,4 +8,4 @@ conditionals::conditional_write(p0: &mut Counter, p1: bool)
 
 conditionals::one_branch_write(p0: &mut Counter, p1: bool)
   writes:
-    p0.value
+    p0.value when (true == p1)

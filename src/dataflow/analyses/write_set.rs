@@ -17,7 +17,7 @@
 //! `apply_summary`, enabling precise propagation of writes, ownership flows,
 //! and values across function boundaries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use move_binary_format::normalized;
@@ -40,7 +40,7 @@ use crate::dataflow::analyses::base_state::{
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, SetDomain};
 use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
-use crate::value::{BytecodeLoc, Value};
+use crate::value::{BoolExp, BytecodeLoc, Value};
 
 type Type = normalized::Type<Symbol>;
 
@@ -61,20 +61,114 @@ impl AbstractDomain for Tracked {
 }
 
 // =============================================================================
+// Guard domain
+
+/// A guard represents the conditions under which a write occurs.
+///
+/// Modeled as a CNF conjunction of known `BoolExp` clauses plus a flag
+/// indicating whether at least one unresolvable condition also guards the write.
+///
+/// Three distinct states:
+/// - `{ clauses: {}, has_unknown: false }` = **unconditional** — write always happens
+/// - `{ clauses: {a, b}, has_unknown: false }` = **fully known** — write happens when `a AND b`
+/// - `{ clauses: {a}, has_unknown: true }` = **partially known** — `a AND <unknown>`
+/// - `{ clauses: {}, has_unknown: true }` = **fully unknown** — guarded but we can't name the condition
+///
+/// **Join = set intersection + boolean AND**: only clauses on ALL paths survive,
+/// and `has_unknown` survives only if both paths had it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guard {
+    pub clauses: BTreeSet<BoolExp>,
+    pub has_unknown: bool,
+    /// Lattice top: "no information yet" (unvisited block).
+    /// `join(top, x) = x` for any `x`. This is needed because the Guard
+    /// lattice goes downward via intersection, so the identity element
+    /// for join is the universal set — which we represent with this flag.
+    top: bool,
+}
+
+impl Guard {
+    /// An unconditional guard — the write always happens.
+    pub fn unconditional() -> Self {
+        Guard {
+            clauses: BTreeSet::new(),
+            has_unknown: false,
+            top: false,
+        }
+    }
+
+    /// Lattice top: identity for intersection join (unvisited-block sentinel).
+    fn top() -> Self {
+        Guard {
+            clauses: BTreeSet::new(),
+            has_unknown: false,
+            top: true,
+        }
+    }
+
+    /// Whether this guard is unconditional (no clauses, no unknown).
+    pub fn is_unconditional(&self) -> bool {
+        !self.top && self.clauses.is_empty() && !self.has_unknown
+    }
+
+    /// Substitute formal parameters in all clauses with actual argument values.
+    pub fn substitute(&self, arg_values: &[Value]) -> Guard {
+        Guard {
+            clauses: self
+                .clauses
+                .iter()
+                .map(|b| b.substitute(arg_values))
+                .collect(),
+            has_unknown: self.has_unknown,
+            top: self.top,
+        }
+    }
+}
+
+impl AbstractDomain for Guard {
+    fn join(&mut self, other: &Self) -> JoinResult {
+        // Top is the identity: join(top, x) = x.
+        if self.top {
+            if other.top {
+                return JoinResult::Unchanged;
+            }
+            *self = other.clone();
+            return JoinResult::Changed;
+        }
+        if other.top {
+            return JoinResult::Unchanged;
+        }
+        let new_clauses: BTreeSet<BoolExp> =
+            self.clauses.intersection(&other.clauses).cloned().collect();
+        let new_unknown = self.has_unknown && other.has_unknown;
+        if new_clauses == self.clauses && new_unknown == self.has_unknown {
+            JoinResult::Unchanged
+        } else {
+            self.clauses = new_clauses;
+            self.has_unknown = new_unknown;
+            JoinResult::Changed
+        }
+    }
+}
+
+// =============================================================================
 // WriteSetState
 
 /// The abstract state for the write-set analysis.
 ///
 /// Embeds a [`BaseState`] for shared alias/value tracking and adds
-/// write-set-specific fields for accumulated writes and ownership flows.
+/// write-set-specific fields for accumulated writes, ownership flows,
+/// and guard context (the conditions that hold at the current program point).
 #[derive(Clone, Debug)]
 pub struct WriteSetState {
     /// Shared alias/value tracking state.
     pub base: BaseState,
-    /// Access paths written so far.
-    pub writes: AccessPathTrie<Tracked>,
+    /// Access paths written so far, each annotated with its guard.
+    pub writes: AccessPathTrie<Guard>,
     /// Access paths with their types flowing into each ownership category.
     pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+    /// Guard context: conditions that hold on all paths to the current point.
+    pub guard_context: Guard,
 }
 
 impl Default for WriteSetState {
@@ -83,6 +177,7 @@ impl Default for WriteSetState {
             base: BaseState::default(),
             writes: AccessPathTrie::new(),
             ownership_flows: BTreeMap::new(),
+            guard_context: Guard::top(),
         }
     }
 }
@@ -92,6 +187,7 @@ impl PartialEq for WriteSetState {
         self.base == other.base
             && self.writes == other.writes
             && self.ownership_flows == other.ownership_flows
+            && self.guard_context == other.guard_context
     }
 }
 
@@ -101,6 +197,7 @@ impl AbstractDomain for WriteSetState {
     fn join(&mut self, other: &Self) -> JoinResult {
         let mut changed = self.base.join(&other.base);
         changed = changed.combine(self.writes.join(&other.writes));
+        changed = changed.combine(self.guard_context.join(&other.guard_context));
         // Join ownership flows pointwise.
         for (ownership, other_set) in &other.ownership_flows {
             match self.ownership_flows.get_mut(ownership) {
@@ -128,28 +225,32 @@ pub fn initial_state(num_params: usize) -> WriteSetState {
         base: initial_base_state(num_params),
         writes: AccessPathTrie::new(),
         ownership_flows: BTreeMap::new(),
+        guard_context: Guard::unconditional(),
     }
 }
 
-/// Record writes for a set of access paths into the trie.
-fn record_writes(writes: &mut AccessPathTrie<Tracked>, aliases: &AliasSet) {
+/// Record writes for a set of access paths into the trie, stamped with the
+/// current guard context.
+fn record_writes(writes: &mut AccessPathTrie<Guard>, aliases: &AliasSet, guard: &Guard) {
     for ap in aliases.iter() {
         let strong = ap.is_statically_known();
-        writes.update_access_path(ap.clone(), Tracked, strong);
+        writes.update_access_path(ap.clone(), guard.clone(), strong);
     }
 }
 
-/// Record writes for aliases extended by an offset.
+/// Record writes for aliases extended by an offset, stamped with the current
+/// guard context.
 fn record_writes_with_offset(
-    writes: &mut AccessPathTrie<Tracked>,
+    writes: &mut AccessPathTrie<Guard>,
     aliases: &AliasSet,
     offset: Offset,
+    guard: &Guard,
 ) {
     for ap in aliases.iter() {
         let mut extended = ap.clone();
         extended.add_offset(offset.clone());
         let strong = extended.is_statically_known();
-        writes.update_access_path(extended, Tracked, strong);
+        writes.update_access_path(extended, guard.clone(), strong);
     }
 }
 
@@ -350,7 +451,7 @@ impl<'a> WriteSet<'a> {
             DataOp::WriteRef => {
                 if let Some(target) = args.first() {
                     let target_aliases = resolve_trivial(&state.base, target);
-                    record_writes(&mut state.writes, &target_aliases);
+                    record_writes(&mut state.writes, &target_aliases, &state.guard_context);
                 }
             }
 
@@ -377,6 +478,7 @@ impl<'a> WriteSet<'a> {
                         &mut state.writes,
                         &vec_aliases,
                         Offset::vector_index_unknown(),
+                        &state.guard_context,
                     );
                 }
             }
@@ -519,7 +621,7 @@ impl<'a> WriteSet<'a> {
                         .get(&r.name)
                         .cloned()
                         .unwrap_or_default();
-                    record_writes(&mut state.writes, &aliases);
+                    record_writes(&mut state.writes, &aliases, &state.guard_context);
                 }
             }
         }
@@ -579,7 +681,7 @@ impl<'a> WriteSet<'a> {
                                 .get(&r.name)
                                 .cloned()
                                 .unwrap_or_default();
-                            record_writes(&mut state.writes, &aliases);
+                            record_writes(&mut state.writes, &aliases, &state.guard_context);
                         }
                     }
                 }
@@ -691,7 +793,7 @@ impl<'a> WriteSet<'a> {
                         .iter()
                         .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
                         .collect();
-                    record_writes(&mut state.writes, &parent_dynamic);
+                    record_writes(&mut state.writes, &parent_dynamic, &state.guard_context);
                     // Alias return values to the dynamic child path
                     // (remove/remove_if_exists return the removed value).
                     if let Some(r) = lhs.first() {
@@ -793,7 +895,12 @@ impl<'a> WriteSet<'a> {
             "extract" | "swap" => {
                 if let Some(opt_arg) = args.first() {
                     let opt_aliases = resolve_trivial(&state.base, opt_arg);
-                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero.clone());
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero.clone(),
+                        &state.guard_context,
+                    );
                     // Alias the return value to opt[0].
                     let extended: AliasSet = opt_aliases
                         .iter()
@@ -816,7 +923,12 @@ impl<'a> WriteSet<'a> {
             "fill" => {
                 if let Some(opt_arg) = args.first() {
                     let opt_aliases = resolve_trivial(&state.base, opt_arg);
-                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero,
+                        &state.guard_context,
+                    );
                 }
                 true
             }
@@ -827,7 +939,12 @@ impl<'a> WriteSet<'a> {
             "swap_or_fill" => {
                 if let Some(opt_arg) = args.first() {
                     let opt_aliases = resolve_trivial(&state.base, opt_arg);
-                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero,
+                        &state.guard_context,
+                    );
                     // Alias return to the option path (the old container).
                     if let Some(r) = lhs.first() {
                         state.base.reg_aliases.insert(r.name, opt_aliases);
@@ -901,7 +1018,7 @@ fn apply_summary(
     let arg_values: Vec<Value> = args.iter().map(|a| resolve_value(&state.base, a)).collect();
 
     // 2. Substitute and merge writes.
-    for (path, _tracked) in summary.writes.iter_paths() {
+    for (path, callee_guard) in summary.writes.iter_paths() {
         match path.root() {
             Root::Formal(i) => {
                 let formal_idx = *i;
@@ -914,6 +1031,20 @@ fn apply_summary(
                     );
                     continue;
                 }
+                // Combine callee guard with caller's guard context:
+                // substitute callee's formal references, then union clauses
+                // with caller's current context.
+                let substituted_guard = callee_guard.substitute(&arg_values);
+                let combined_guard = Guard {
+                    clauses: state
+                        .guard_context
+                        .clauses
+                        .union(&substituted_guard.clauses)
+                        .cloned()
+                        .collect(),
+                    has_unknown: state.guard_context.has_unknown || substituted_guard.has_unknown,
+                    top: false,
+                };
                 let callee_offsets = path.offsets();
                 for caller_alias in arg_aliases[formal_idx].iter() {
                     let mut new_path = caller_alias.clone();
@@ -925,7 +1056,9 @@ fn apply_summary(
                         }
                     }
                     let strong = new_path.is_statically_known();
-                    state.writes.update_access_path(new_path, Tracked, strong);
+                    state
+                        .writes
+                        .update_access_path(new_path, combined_guard.clone(), strong);
                 }
             }
             Root::Pack { .. } | Root::Local(_) | Root::Return(_) => {
@@ -1025,8 +1158,8 @@ fn apply_summary(
 /// The result of analyzing a single function.
 #[derive(Clone, Debug)]
 pub struct FunctionSummary {
-    /// Access paths that the function may write.
-    pub writes: AccessPathTrie<Tracked>,
+    /// Access paths that the function may write, each annotated with its guard.
+    pub writes: AccessPathTrie<Guard>,
     /// Access paths with their types flowing into each ownership function category.
     pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
     /// Per-return-index abstract values. `Env(Formal(i).offsets)` tracks that
@@ -1048,6 +1181,116 @@ impl fmt::Display for FunctionSummary {
         }
         Ok(())
     }
+}
+
+// =============================================================================
+// Guard propagation helpers
+
+/// Extract a `BoolExp` from a `Value`, if it is a known boolean expression.
+///
+/// - `BoolExp(b)` → `Some(b)` (comparison result, assertion condition, etc.)
+/// - `Env(path)` → `Some(Cmp(Eq, Env(path), true))` (boolean parameter/field)
+/// - `Constant(Bool(b))` → `Some(Cmp(Eq, Constant(Bool(b)), true))`
+/// - `Unknown` and non-boolean → `None`
+fn resolve_bool_exp_from_value(val: &Value) -> Option<BoolExp> {
+    match val {
+        Value::BoolExp(b) => Some(b.clone()),
+        Value::Env(_) => {
+            // Boolean parameter or field used as a condition.
+            Some(BoolExp::cmp(
+                crate::value::CmpOp::Eq,
+                val.clone(),
+                Value::Constant(crate::value::Constant::Bool(true)),
+            ))
+        }
+        Value::Constant(crate::value::Constant::Bool(_)) => Some(BoolExp::cmp(
+            crate::value::CmpOp::Eq,
+            val.clone(),
+            Value::Constant(crate::value::Constant::Bool(true)),
+        )),
+        _ => None,
+    }
+}
+
+/// Propagate post-state to successors with guard context adjustments.
+///
+/// At `JumpIf`, the then-successor receives the condition as an additional
+/// clause, and the else-successor receives the negation. If the condition
+/// is unknown, both successors get `has_unknown: true`.
+///
+/// Returns a list of successors whose pre-state changed (needs re-analysis).
+fn propagate_to_successors(
+    block: &move_stackless_bytecode_2::ast::BasicBlock,
+    post: &WriteSetState,
+    fallthrough: Option<Label>,
+    state_map: &mut StateMap<WriteSetState>,
+    base: &BaseState,
+) -> Vec<Label> {
+    use crate::dataflow::analysis::block_successors;
+
+    let mut changed_succs = Vec::new();
+
+    match block.instructions.last() {
+        Some(Instruction::JumpIf {
+            condition,
+            then_label,
+            else_label,
+        }) => {
+            let cond_value = resolve_value(base, condition);
+            let bool_exp = resolve_bool_exp_from_value(&cond_value);
+
+            // Propagate to then-branch
+            {
+                let mut then_state = post.clone();
+                match &bool_exp {
+                    Some(b) => {
+                        then_state.guard_context.clauses.insert(b.clone());
+                    }
+                    None => {
+                        then_state.guard_context.has_unknown = true;
+                    }
+                }
+                if let Some(succ_state) = state_map.get_mut(then_label) {
+                    if succ_state.pre.join(&then_state) == JoinResult::Changed {
+                        changed_succs.push(*then_label);
+                    }
+                }
+            }
+
+            // Propagate to else-branch
+            {
+                let mut else_state = post.clone();
+                match &bool_exp {
+                    Some(b) => {
+                        else_state
+                            .guard_context
+                            .clauses
+                            .insert(BoolExp::not(b.clone()));
+                    }
+                    None => {
+                        else_state.guard_context.has_unknown = true;
+                    }
+                }
+                if let Some(succ_state) = state_map.get_mut(else_label) {
+                    if succ_state.pre.join(&else_state) == JoinResult::Changed {
+                        changed_succs.push(*else_label);
+                    }
+                }
+            }
+        }
+        _ => {
+            // Non-JumpIf terminators: propagate post unchanged to all successors
+            for succ in block_successors(block, fallthrough) {
+                if let Some(succ_state) = state_map.get_mut(&succ) {
+                    if succ_state.pre.join(post) == JoinResult::Changed {
+                        changed_succs.push(succ);
+                    }
+                }
+            }
+        }
+    }
+
+    changed_succs
 }
 
 // =============================================================================
@@ -1076,7 +1319,7 @@ pub fn analyze(
 
     // We need to manually drive the fixpoint because the transfer function
     // needs the current label (for CallReturn roots).
-    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use crate::dataflow::analysis::{BlockState, compute_fallthrough_map};
     use std::collections::VecDeque;
 
     let fallthrough = compute_fallthrough_map(func);
@@ -1116,11 +1359,16 @@ pub fn analyze(
         }
         let post = state;
 
-        for succ in block_successors(block, fallthrough.get(&label).copied()) {
-            if let Some(succ_state) = state_map.get_mut(&succ) {
-                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
-                    work_list.push_back(succ);
-                }
+        let changed_succs = propagate_to_successors(
+            block,
+            &post,
+            fallthrough.get(&label).copied(),
+            &mut state_map,
+            &post.base,
+        );
+        for succ in changed_succs {
+            if !work_list.contains(&succ) {
+                work_list.push_back(succ);
             }
         }
         state_map.get_mut(&label).unwrap().post = post;
@@ -1192,7 +1440,7 @@ fn analyze_with_scc(
     let transfer = WriteSet::with_summaries_and_scc(module_id, func_name, summaries, current_scc);
     let init = initial_state(num_params);
 
-    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use crate::dataflow::analysis::{BlockState, compute_fallthrough_map};
     use std::collections::VecDeque;
 
     let fallthrough = compute_fallthrough_map(func);
@@ -1232,11 +1480,16 @@ fn analyze_with_scc(
         }
         let post = state;
 
-        for succ in block_successors(block, fallthrough.get(&label).copied()) {
-            if let Some(succ_state) = state_map.get_mut(&succ) {
-                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
-                    work_list.push_back(succ);
-                }
+        let changed_succs = propagate_to_successors(
+            block,
+            &post,
+            fallthrough.get(&label).copied(),
+            &mut state_map,
+            &post.base,
+        );
+        for succ in changed_succs {
+            if !work_list.contains(&succ) {
+                work_list.push_back(succ);
             }
         }
         state_map.get_mut(&label).unwrap().post = post;
@@ -2798,7 +3051,7 @@ mod tests {
 
     /// Helper: create a FunctionSummary for testing apply_summary.
     fn make_summary(
-        writes: AccessPathTrie<Tracked>,
+        writes: AccessPathTrie<Guard>,
         ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
         return_values: Vec<Value>,
     ) -> FunctionSummary {
@@ -2874,10 +3127,10 @@ mod tests {
     #[test]
     fn test_apply_summary_mutation_through_mut_ref() {
         // Callee: fun mutate(obj: &mut Obj) { obj.field = 1; }
-        // writes: {Formal(0).field: Tracked}
+        // writes: {Formal(0).field: Guard::unconditional()}
         let mut writes = AccessPathTrie::new();
         let write_path = AccessPath::new(Root::formal(0), vec![Offset::field(sym("field"))]);
-        writes.update_access_path(write_path, Tracked, true);
+        writes.update_access_path(write_path, Guard::unconditional(), true);
 
         let summary = make_summary(writes, BTreeMap::new(), vec![]);
 
@@ -3127,7 +3380,7 @@ mod tests {
                 Root::formal(1),
             )))],
         );
-        writes.update_access_path(write_path, Tracked, true);
+        writes.update_access_path(write_path, Guard::unconditional(), true);
 
         let summary = make_summary(writes, BTreeMap::new(), vec![]);
 

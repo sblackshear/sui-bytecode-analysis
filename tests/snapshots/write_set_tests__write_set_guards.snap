@@ -1,0 +1,43 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+guards::assertion_guard(p0: &mut Counter)
+  writes:
+    p0.label when (7 == Env(p0.value))
+
+guards::assertion_then_conditional(p0: &mut Counter, p1: bool)
+  writes:
+    p0.label when (7 == Env(p0.value))
+    p0.value when (7 == Env(p0.value))
+
+guards::both_branches_write(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value
+
+guards::comparison_guard(p0: &mut Counter, p1: u64)
+  writes:
+    p0.label when (Env(p0.value) < p1)
+
+guards::early_return_guard(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (!(true == p1))
+
+guards::guarded_write(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+guards::mixed_writes(p0: &mut Counter, p1: bool)
+  writes:
+    p0.label when (true == p1)
+    p0.value
+
+guards::nested_conditionals(p0: &mut Counter, p1: bool, p2: bool)
+  writes:
+    p0.value when ((true == p1) && (true == p2))
+
+guards::unknown_bool
+
+guards::unknown_guard(p0: &mut Counter)
+  writes:
+    p0.value when <unknown>

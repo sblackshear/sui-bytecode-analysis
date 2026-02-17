@@ -17,7 +17,7 @@ use move_symbol_pool::Symbol;
 use crate::access_path::{AccessPath, Offset, Root};
 use crate::access_path_trie::AccessPathTrie;
 use crate::call_graph::FunctionId;
-use crate::dataflow::analyses::write_set::{FunctionSummary, Tracked};
+use crate::dataflow::analyses::write_set::{FunctionSummary, Guard};
 use crate::object_metadata::sui_addr;
 use crate::value::Value;
 
@@ -53,7 +53,7 @@ fn write_ret(writes: &[(usize, &[Offset])], return_values: Vec<Value>) -> Functi
     for (formal_idx, offsets) in writes {
         let ap = AccessPath::new(Root::formal(*formal_idx), offsets.to_vec());
         let strong = ap.is_statically_known();
-        trie.update_access_path(ap, Tracked, strong);
+        trie.update_access_path(ap, Guard::unconditional(), strong);
     }
     FunctionSummary {
         writes: trie,
