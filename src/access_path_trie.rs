@@ -77,6 +77,22 @@ impl<T: AbstractDomain + Clone> TrieNode<T> {
         self.data.is_none() && self.children.is_empty()
     }
 
+    /// Assert structural invariant (debug builds only): Wildcard children
+    /// must be leaf nodes (no children of their own).
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_valid(&self) {
+        for (offset, child) in &self.children {
+            if *offset == Offset::Wildcard {
+                debug_assert!(
+                    child.children.is_empty(),
+                    "Wildcard node must have no children, but found: {:?}",
+                    child.children.keys().collect::<Vec<_>>()
+                );
+            }
+            child.debug_assert_valid();
+        }
+    }
+
     /// Navigate to a child by offset, returning a reference if it exists.
     pub fn get_offset(&self, offset: &Offset) -> Option<&TrieNode<T>> {
         self.children.get(offset)
@@ -220,6 +236,15 @@ impl<T: AbstractDomain + Clone> AccessPathTrie<T> {
         self.roots.is_empty()
     }
 
+    /// Assert structural invariant (debug builds only): no Wildcard node
+    /// has children.
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_valid(&self) {
+        for node in self.roots.values() {
+            node.debug_assert_valid();
+        }
+    }
+
     /// Return a reference to the roots map.
     pub fn roots(&self) -> &BTreeMap<Root, TrieNode<T>> {
         &self.roots
@@ -360,6 +385,13 @@ fn update_node<T: AbstractDomain + Clone>(
         }
         return;
     }
+    // Wildcard means "some unknown field" — it must be terminal.
+    debug_assert!(
+        offsets[0] != Offset::Wildcard || offsets.len() == 1,
+        "Wildcard offset must be terminal, but found {} trailing offsets: {:?}",
+        offsets.len() - 1,
+        &offsets[1..]
+    );
     let child = node
         .children
         .entry(offsets[0].clone())

@@ -1,0 +1,19 @@
+---
+source: tests/write_set_tests.rs
+expression: output_dynamic
+---
+interproc_dynamic::compute_key(p0: u64)
+
+interproc_dynamic::mutate_child(p0: &mut Child)
+  writes:
+    p0.active
+    p0.total_supply.value
+
+interproc_dynamic::mutate_via_dynamic(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{_}.*
+
+interproc_dynamic::mutate_via_dynamic_known_key(p0: &mut Registry, p1: u64)
+  writes:
+    p0.{p1}.active
+    p0.{p1}.total_supply.value

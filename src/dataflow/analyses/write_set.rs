@@ -917,8 +917,12 @@ fn apply_summary(
                 let callee_offsets = path.offsets();
                 for caller_alias in arg_aliases[formal_idx].iter() {
                     let mut new_path = caller_alias.clone();
-                    for offset in callee_offsets {
-                        new_path.add_offset(substitute_offset(offset, &arg_values));
+                    // If the caller alias ends with Wildcard, callee offsets
+                    // cannot add precision — skip appending them.
+                    if caller_alias.offsets().last() != Some(&Offset::Wildcard) {
+                        for offset in callee_offsets {
+                            new_path.add_offset(substitute_offset(offset, &arg_values));
+                        }
                     }
                     let strong = new_path.is_statically_known();
                     state.writes.update_access_path(new_path, Tracked, strong);
@@ -935,6 +939,8 @@ fn apply_summary(
             }
         }
     }
+    #[cfg(debug_assertions)]
+    state.writes.debug_assert_valid();
 
     // 3. Substitute and merge ownership flows.
     for (ownership, set) in &summary.ownership_flows {
@@ -949,8 +955,12 @@ fn apply_summary(
                     let caller_set = state.ownership_flows.entry(*ownership).or_default();
                     for caller_alias in arg_aliases[formal_idx].iter() {
                         let mut new_path = caller_alias.clone();
-                        for offset in callee_offsets {
-                            new_path.add_offset(substitute_offset(offset, &arg_values));
+                        // If the caller alias ends with Wildcard, callee offsets
+                        // cannot add precision — skip appending them.
+                        if caller_alias.offsets().last() != Some(&Offset::Wildcard) {
+                            for offset in callee_offsets {
+                                new_path.add_offset(substitute_offset(offset, &arg_values));
+                            }
                         }
                         caller_set.insert((new_path, ty.clone()));
                     }
