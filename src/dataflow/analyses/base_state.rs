@@ -15,11 +15,13 @@
 use move_binary_format::normalized;
 use move_symbol_pool::Symbol;
 
-use move_stackless_bytecode_2::ast::{Label, LocalId, LocalOp, RegId, Register, Trivial};
+use move_stackless_bytecode_2::ast::{
+    Label, LocalId, LocalOp, PrimitiveOp, RegId, Register, Trivial,
+};
 
 use crate::access_path::{AccessPath, Offset, Root};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
-use crate::value::Value;
+use crate::value::{BoolExp, CmpOp, Constant, Value};
 
 type Type = normalized::Type<Symbol>;
 
@@ -248,9 +250,99 @@ pub fn base_assign_constant(
     }
 }
 
-/// Handle `AssignReg { lhs, rhs: Primitive { .. } }`: fresh values, no aliases.
-pub fn base_assign_primitive(base: &mut BaseState, lhs: &[Register]) {
-    for r in lhs {
+/// Extract a `BoolExp` from a resolved value. If the value is already a
+/// `BoolExp`, return it directly. Otherwise, treat it as "val is true"
+/// by wrapping it as `Cmp(Eq, val, Constant(Bool(true)))`.
+fn resolve_bool_exp(val: &Value) -> BoolExp {
+    match val {
+        Value::BoolExp(b) => b.clone(),
+        other => BoolExp::cmp(
+            CmpOp::Eq,
+            other.clone(),
+            Value::Constant(Constant::Bool(true)),
+        ),
+    }
+}
+
+/// Handle `AssignReg { lhs, rhs: Primitive { op, args } }`: produce `BoolExp`
+/// for comparison and boolean ops, `Unknown` for arithmetic/bitwise/casts.
+pub fn base_assign_primitive(
+    base: &mut BaseState,
+    lhs: &[Register],
+    op: &PrimitiveOp,
+    args: &[Trivial],
+) {
+    let val = match op {
+        // Comparison ops → BoolExp::Cmp
+        PrimitiveOp::Equal => {
+            let lv = resolve_value(base, &args[0]);
+            let rv = resolve_value(base, &args[1]);
+            Value::BoolExp(BoolExp::cmp(CmpOp::Eq, lv, rv))
+        }
+        PrimitiveOp::NotEqual => {
+            let lv = resolve_value(base, &args[0]);
+            let rv = resolve_value(base, &args[1]);
+            Value::BoolExp(BoolExp::cmp(CmpOp::Neq, lv, rv))
+        }
+        PrimitiveOp::LessThan => {
+            let lv = resolve_value(base, &args[0]);
+            let rv = resolve_value(base, &args[1]);
+            Value::BoolExp(BoolExp::cmp(CmpOp::Lt, lv, rv))
+        }
+        PrimitiveOp::GreaterThan => {
+            let lv = resolve_value(base, &args[0]);
+            let rv = resolve_value(base, &args[1]);
+            Value::BoolExp(BoolExp::cmp(CmpOp::Gt, lv, rv))
+        }
+        PrimitiveOp::LessThanOrEqual => {
+            let lv = resolve_value(base, &args[0]);
+            let rv = resolve_value(base, &args[1]);
+            Value::BoolExp(BoolExp::cmp(CmpOp::Le, lv, rv))
+        }
+        PrimitiveOp::GreaterThanOrEqual => {
+            let lv = resolve_value(base, &args[0]);
+            let rv = resolve_value(base, &args[1]);
+            Value::BoolExp(BoolExp::cmp(CmpOp::Ge, lv, rv))
+        }
+        // Boolean connectives → BoolExp::And/Or/Not
+        PrimitiveOp::And => {
+            let a = resolve_bool_exp(&resolve_value(base, &args[0]));
+            let b = resolve_bool_exp(&resolve_value(base, &args[1]));
+            Value::BoolExp(BoolExp::and(a, b))
+        }
+        PrimitiveOp::Or => {
+            let a = resolve_bool_exp(&resolve_value(base, &args[0]));
+            let b = resolve_bool_exp(&resolve_value(base, &args[1]));
+            Value::BoolExp(BoolExp::or(a, b))
+        }
+        PrimitiveOp::Not => {
+            let a = resolve_bool_exp(&resolve_value(base, &args[0]));
+            Value::BoolExp(BoolExp::not(a))
+        }
+        // Arithmetic, bitwise, casts → Unknown
+        PrimitiveOp::Add
+        | PrimitiveOp::Subtract
+        | PrimitiveOp::Multiply
+        | PrimitiveOp::Divide
+        | PrimitiveOp::Modulo
+        | PrimitiveOp::BitOr
+        | PrimitiveOp::BitAnd
+        | PrimitiveOp::Xor
+        | PrimitiveOp::ShiftLeft
+        | PrimitiveOp::ShiftRight
+        | PrimitiveOp::CastU8
+        | PrimitiveOp::CastU16
+        | PrimitiveOp::CastU32
+        | PrimitiveOp::CastU64
+        | PrimitiveOp::CastU128
+        | PrimitiveOp::CastU256 => Value::Unknown,
+    };
+
+    if let Some(r) = lhs.first() {
+        base.reg_aliases.insert(r.name, AliasSet::default());
+        base.reg_values.insert(r.name, val);
+    }
+    for r in lhs.iter().skip(1) {
         base.reg_aliases.insert(r.name, AliasSet::default());
         base.reg_values.insert(r.name, Value::Unknown);
     }

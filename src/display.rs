@@ -17,7 +17,7 @@ use crate::access_path::{AccessPath, Offset, Root};
 use crate::dataflow::analyses::write_set::FunctionSummary;
 use crate::taint_spec::SinkKind;
 use crate::trace::TaintReport;
-use crate::value::Value;
+use crate::value::{BoolExp, Value};
 
 // =============================================================================
 // Path formatting
@@ -80,7 +80,36 @@ fn format_value_pretty(value: &Value) -> String {
                 format!("{{{}}}", fields.join(", "))
             }
         }
+        Value::BoolExp(b) => format_bool_exp_pretty(b),
         Value::Unknown => "_".to_string(),
+    }
+}
+
+fn format_bool_exp_pretty(b: &BoolExp) -> String {
+    match b {
+        BoolExp::Cmp(op, lhs, rhs) => {
+            format!(
+                "({} {} {})",
+                format_value_pretty(lhs),
+                op,
+                format_value_pretty(rhs)
+            )
+        }
+        BoolExp::And(a, b) => {
+            format!(
+                "({} && {})",
+                format_bool_exp_pretty(a),
+                format_bool_exp_pretty(b)
+            )
+        }
+        BoolExp::Or(a, b) => {
+            format!(
+                "({} || {})",
+                format_bool_exp_pretty(a),
+                format_bool_exp_pretty(b)
+            )
+        }
+        BoolExp::Not(e) => format!("(!{})", format_bool_exp_pretty(e)),
     }
 }
 

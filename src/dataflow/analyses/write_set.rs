@@ -307,8 +307,8 @@ impl<'a> TransferFunctions for WriteSet<'a> {
                         self.handle_call(state, lhs, target, args, label, idx);
                     }
 
-                    RValue::Primitive { .. } => {
-                        base_assign_primitive(&mut state.base, lhs);
+                    RValue::Primitive { op, args } => {
+                        base_assign_primitive(&mut state.base, lhs, op, args);
                     }
                 }
             }

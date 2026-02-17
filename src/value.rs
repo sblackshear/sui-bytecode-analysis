@@ -50,8 +50,116 @@ pub struct BytecodeLoc {
     pub instr_idx: usize,
 }
 
+/// Comparison operator for symbolic boolean expressions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+/// A symbolic boolean expression produced by comparison and boolean operations.
+///
+/// There is intentionally no `Unknown` variant here. When two different
+/// BoolExps are joined at a control flow merge, the result is `Value::Unknown`
+/// — consistent with how `Constant`, `Env`, and `FreshUID` joins work.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BoolExp {
+    Cmp(CmpOp, Box<Value>, Box<Value>),
+    And(Box<BoolExp>, Box<BoolExp>),
+    Or(Box<BoolExp>, Box<BoolExp>),
+    Not(Box<BoolExp>),
+}
+
+impl BoolExp {
+    /// Smart constructor for comparisons with normalization:
+    /// - `Gt(a, b)` → `Lt(b, a)`, `Ge(a, b)` → `Le(b, a)`
+    /// - For commutative ops (`Eq`, `Neq`), operands are sorted by `Ord`
+    pub fn cmp(op: CmpOp, lhs: Value, rhs: Value) -> Self {
+        match op {
+            CmpOp::Gt => BoolExp::Cmp(CmpOp::Lt, Box::new(rhs), Box::new(lhs)),
+            CmpOp::Ge => BoolExp::Cmp(CmpOp::Le, Box::new(rhs), Box::new(lhs)),
+            CmpOp::Eq | CmpOp::Neq => {
+                if lhs <= rhs {
+                    BoolExp::Cmp(op, Box::new(lhs), Box::new(rhs))
+                } else {
+                    BoolExp::Cmp(op, Box::new(rhs), Box::new(lhs))
+                }
+            }
+            CmpOp::Lt | CmpOp::Le => BoolExp::Cmp(op, Box::new(lhs), Box::new(rhs)),
+        }
+    }
+
+    /// Smart constructor for `And` with commutative normalization.
+    pub fn and(a: BoolExp, b: BoolExp) -> Self {
+        if a <= b {
+            BoolExp::And(Box::new(a), Box::new(b))
+        } else {
+            BoolExp::And(Box::new(b), Box::new(a))
+        }
+    }
+
+    /// Smart constructor for `Or` with commutative normalization.
+    pub fn or(a: BoolExp, b: BoolExp) -> Self {
+        if a <= b {
+            BoolExp::Or(Box::new(a), Box::new(b))
+        } else {
+            BoolExp::Or(Box::new(b), Box::new(a))
+        }
+    }
+
+    /// Smart constructor for `Not` with double-negation elimination.
+    pub fn not(e: BoolExp) -> Self {
+        match e {
+            BoolExp::Not(inner) => *inner,
+            other => BoolExp::Not(Box::new(other)),
+        }
+    }
+
+    /// Recursively substitute formal parameters with actual argument values.
+    pub fn substitute(&self, arg_values: &[Value]) -> BoolExp {
+        match self {
+            BoolExp::Cmp(op, lhs, rhs) => {
+                let new_lhs = lhs.substitute(arg_values);
+                let new_rhs = rhs.substitute(arg_values);
+                BoolExp::cmp(op.clone(), new_lhs, new_rhs)
+            }
+            BoolExp::And(a, b) => BoolExp::and(a.substitute(arg_values), b.substitute(arg_values)),
+            BoolExp::Or(a, b) => BoolExp::or(a.substitute(arg_values), b.substitute(arg_values)),
+            BoolExp::Not(e) => BoolExp::not(e.substitute(arg_values)),
+        }
+    }
+}
+
+impl fmt::Display for CmpOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CmpOp::Eq => write!(f, "=="),
+            CmpOp::Neq => write!(f, "!="),
+            CmpOp::Lt => write!(f, "<"),
+            CmpOp::Gt => write!(f, ">"),
+            CmpOp::Le => write!(f, "<="),
+            CmpOp::Ge => write!(f, ">="),
+        }
+    }
+}
+
+impl fmt::Display for BoolExp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoolExp::Cmp(op, lhs, rhs) => write!(f, "({} {} {})", lhs, op, rhs),
+            BoolExp::And(a, b) => write!(f, "({} && {})", a, b),
+            BoolExp::Or(a, b) => write!(f, "({} || {})", a, b),
+            BoolExp::Not(e) => write!(f, "(!{})", e),
+        }
+    }
+}
+
 /// Abstract value: a known constant, an environment-captured value, a fresh
-/// UID, a record of field values, or unknown.
+/// UID, a record of field values, a boolean expression, or unknown.
 ///
 /// `Env(AccessPath)` represents "the value at this access path as it existed at
 /// function entry." This is deterministic per call — if a parameter is used as
@@ -68,12 +176,16 @@ pub struct BytecodeLoc {
 /// fields — only those with deterministic values. **INVARIANT**: Records MUST
 /// NEVER contain `Unknown` values; if a field becomes unknown, it should be
 /// removed from the map. This prevents redundancy and saves space.
+///
+/// `BoolExp(BoolExp)` represents a symbolic boolean expression produced by
+/// comparison or boolean operations (e.g., `x == 5`, `a && b`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Constant(Constant),
     Env(AccessPath),
     FreshUID(BytecodeLoc),
     Record(BTreeMap<Symbol, Value>),
+    BoolExp(BoolExp),
     Unknown,
 }
 
@@ -281,6 +393,7 @@ impl Value {
                 }
                 Value::Record(result)
             }
+            Value::BoolExp(b) => Value::BoolExp(b.substitute(arg_values)),
             Value::Constant(_) | Value::FreshUID(_) | Value::Unknown => self.clone(),
         }
     }
@@ -308,6 +421,8 @@ impl AbstractDomain for Value {
             (Value::Env(a), Value::Env(b)) if a == b => JoinResult::Unchanged,
             // Same fresh UID — no change.
             (Value::FreshUID(a), Value::FreshUID(b)) if a == b => JoinResult::Unchanged,
+            // Same boolean expression — no change.
+            (Value::BoolExp(a), Value::BoolExp(b)) if a == b => JoinResult::Unchanged,
             // Record ⊔ Record: keep only fields with matching values.
             // Fields with different values are dropped (not widened to Unknown,
             // which would violate the Record invariant).
@@ -380,6 +495,7 @@ impl fmt::Display for Value {
                 }
                 f.write_str("}")
             }
+            Value::BoolExp(b) => write!(f, "{}", b),
             Value::Unknown => f.write_str("_"),
         }
     }
@@ -1003,13 +1119,19 @@ mod tests {
         let e = Value::Env(AccessPath::new_root(Root::formal(0)));
         let uid = Value::FreshUID(test_bytecode_loc(0, 1));
         let rec = Value::empty_record();
+        let bexp = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        ));
         let u = Value::Unknown;
 
-        // Constant < Env < FreshUID < Record < Unknown
+        // Constant < Env < FreshUID < Record < BoolExp < Unknown
         assert!(c < e);
         assert!(e < uid);
         assert!(uid < rec);
-        assert!(rec < u);
+        assert!(rec < bexp);
+        assert!(bexp < u);
     }
 
     #[test]
@@ -1036,5 +1158,426 @@ mod tests {
         assert!(!record.is_unknown());
         assert!(record.is_record());
         assert!(record.is_deterministic());
+    }
+
+    // ─── BoolExp join tests ─────────────────────────────────────────
+
+    #[test]
+    fn test_boolexp_join_same() {
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        let mut v1 = Value::BoolExp(b.clone());
+        let v2 = Value::BoolExp(b);
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+        assert!(matches!(v1, Value::BoolExp(_)));
+    }
+
+    #[test]
+    fn test_boolexp_join_different() {
+        // Design decision: no BoolExp::Unknown; different expressions widen to Value::Unknown
+        let mut v1 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        let v2 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        ));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_boolexp_join_with_constant() {
+        let mut v1 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        let v2 = Value::Constant(Constant::Bool(true));
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_boolexp_join_with_unknown() {
+        let mut v1 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        let v2 = Value::Unknown;
+        assert_eq!(v1.join(&v2), JoinResult::Changed);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_unknown_absorbs_boolexp() {
+        let mut v1 = Value::Unknown;
+        let v2 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+        assert_eq!(v1, Value::Unknown);
+    }
+
+    #[test]
+    fn test_boolexp_join_nested_same() {
+        let inner1 = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        let inner2 = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        );
+        let b = BoolExp::and(inner1, inner2);
+        let mut v1 = Value::BoolExp(b.clone());
+        let v2 = Value::BoolExp(b);
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+    }
+
+    // ─── BoolExp display tests ──────────────────────────────────────
+
+    #[test]
+    fn test_boolexp_display_cmp() {
+        let b = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        assert_eq!(format!("{}", b), "(5 == 10)");
+    }
+
+    #[test]
+    fn test_boolexp_display_env_gt_unknown() {
+        use crate::access_path::{AccessPath, Root};
+        // Gt normalizes to Lt with swapped operands: Gt(Env(Formal(0)), _) → Lt(_, Env(Formal(0)))
+        let b = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Gt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Unknown,
+        ));
+        assert_eq!(format!("{}", b), "(_ < Env(Formal(0)))");
+    }
+
+    #[test]
+    fn test_boolexp_display_and() {
+        let left = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        );
+        let right = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(3)),
+            Value::Constant(Constant::Num(4)),
+        );
+        let b = Value::BoolExp(BoolExp::and(left, right));
+        assert_eq!(format!("{}", b), "((1 == 2) && (3 < 4))");
+    }
+
+    #[test]
+    fn test_boolexp_display_not() {
+        let inner = BoolExp::cmp(
+            CmpOp::Neq,
+            Value::Constant(Constant::Bool(false)),
+            Value::Constant(Constant::Bool(true)),
+        );
+        let b = Value::BoolExp(BoolExp::not(inner));
+        assert_eq!(format!("{}", b), "(!(false != true))");
+    }
+
+    // ─── BoolExp substitute tests ───────────────────────────────────
+
+    #[test]
+    fn test_boolexp_substitute_cmp() {
+        use crate::access_path::{AccessPath, Root};
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(42)),
+        );
+        let v = Value::BoolExp(b);
+        let actual = Value::Constant(Constant::Num(7));
+        let result = v.substitute(&[actual.clone()]);
+        // After substitution, Formal(0) → Constant(7)
+        // Eq is commutative, so normalized: smaller operand first
+        let expected = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(7)),
+            Value::Constant(Constant::Num(42)),
+        ));
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_boolexp_substitute_and() {
+        use crate::access_path::{AccessPath, Root};
+        let left = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(1)),
+        );
+        let right = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(1))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::and(left, right);
+        let v = Value::BoolExp(b);
+        let result = v.substitute(&[
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(3)),
+        ]);
+        // Both formals substituted
+        let expected = Value::BoolExp(BoolExp::and(
+            BoolExp::cmp(
+                CmpOp::Eq,
+                Value::Constant(Constant::Num(5)),
+                Value::Constant(Constant::Num(1)),
+            ),
+            BoolExp::cmp(
+                CmpOp::Lt,
+                Value::Constant(Constant::Num(3)),
+                Value::Constant(Constant::Num(10)),
+            ),
+        ));
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_boolexp_substitute_preserves_unknown_operand() {
+        use crate::access_path::{AccessPath, Root};
+        let b = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Unknown,
+        );
+        let v = Value::BoolExp(b);
+        let actual = Value::Constant(Constant::Num(99));
+        let result = v.substitute(&[actual]);
+        // Formal(0) → 99, Unknown stays Unknown
+        let expected = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(99)),
+            Value::Unknown,
+        ));
+        assert_eq!(result, expected);
+    }
+
+    // ─── BoolExp ordering/predicates ────────────────────────────────
+
+    #[test]
+    fn test_boolexp_ordering() {
+        use crate::access_path::{AccessPath, Root};
+        let c = Value::Constant(Constant::Num(0));
+        let e = Value::Env(AccessPath::new_root(Root::formal(0)));
+        let uid = Value::FreshUID(test_bytecode_loc(0, 1));
+        let rec = Value::empty_record();
+        let bexp = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        ));
+        let u = Value::Unknown;
+
+        // Constant < Env < FreshUID < Record < BoolExp < Unknown
+        assert!(c < e);
+        assert!(e < uid);
+        assert!(uid < rec);
+        assert!(rec < bexp);
+        assert!(bexp < u);
+    }
+
+    #[test]
+    fn test_boolexp_predicates() {
+        let bexp = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        ));
+        assert!(!bexp.is_constant());
+        assert!(!bexp.is_unknown());
+        assert!(!bexp.is_record());
+        assert!(bexp.is_deterministic());
+    }
+
+    // ─── BoolExp normalization tests ────────────────────────────────
+
+    #[test]
+    fn test_normalize_eq_commutative() {
+        // Cmp(Eq, 10, 5) normalizes to Cmp(Eq, 5, 10) since Constant(5) < Constant(10)
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(5)),
+        );
+        assert_eq!(
+            b,
+            BoolExp::Cmp(
+                CmpOp::Eq,
+                Box::new(Value::Constant(Constant::Num(5))),
+                Box::new(Value::Constant(Constant::Num(10))),
+            )
+        );
+    }
+
+    #[test]
+    fn test_normalize_neq_commutative() {
+        use crate::access_path::{AccessPath, Root};
+        // Cmp(Neq, Env(Formal(1)), Env(Formal(0))) normalizes to Cmp(Neq, Env(Formal(0)), Env(Formal(1)))
+        let b = BoolExp::cmp(
+            CmpOp::Neq,
+            Value::Env(AccessPath::new_root(Root::formal(1))),
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+        );
+        assert_eq!(
+            b,
+            BoolExp::Cmp(
+                CmpOp::Neq,
+                Box::new(Value::Env(AccessPath::new_root(Root::formal(0)))),
+                Box::new(Value::Env(AccessPath::new_root(Root::formal(1)))),
+            )
+        );
+    }
+
+    #[test]
+    fn test_normalize_gt_to_lt() {
+        // Cmp(Gt, a, b) becomes Cmp(Lt, b, a)
+        let b = BoolExp::cmp(
+            CmpOp::Gt,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(5)),
+        );
+        assert_eq!(
+            b,
+            BoolExp::Cmp(
+                CmpOp::Lt,
+                Box::new(Value::Constant(Constant::Num(5))),
+                Box::new(Value::Constant(Constant::Num(10))),
+            )
+        );
+    }
+
+    #[test]
+    fn test_normalize_ge_to_le() {
+        // Cmp(Ge, a, b) becomes Cmp(Le, b, a)
+        let b = BoolExp::cmp(
+            CmpOp::Ge,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(5)),
+        );
+        assert_eq!(
+            b,
+            BoolExp::Cmp(
+                CmpOp::Le,
+                Box::new(Value::Constant(Constant::Num(5))),
+                Box::new(Value::Constant(Constant::Num(10))),
+            )
+        );
+    }
+
+    #[test]
+    fn test_normalize_lt_no_change() {
+        // Cmp(Lt, 5, 10) stays as-is
+        let b = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        assert_eq!(
+            b,
+            BoolExp::Cmp(
+                CmpOp::Lt,
+                Box::new(Value::Constant(Constant::Num(5))),
+                Box::new(Value::Constant(Constant::Num(10))),
+            )
+        );
+    }
+
+    #[test]
+    fn test_normalize_and_commutative() {
+        // And(bigger, smaller) normalizes to And(smaller, bigger)
+        let bigger = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(20)),
+        );
+        let smaller = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        );
+        let b = BoolExp::and(bigger.clone(), smaller.clone());
+        assert_eq!(b, BoolExp::And(Box::new(smaller), Box::new(bigger)));
+    }
+
+    #[test]
+    fn test_normalize_or_commutative() {
+        let bigger = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(20)),
+        );
+        let smaller = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        );
+        let b = BoolExp::or(bigger.clone(), smaller.clone());
+        assert_eq!(b, BoolExp::Or(Box::new(smaller), Box::new(bigger)));
+    }
+
+    #[test]
+    fn test_normalize_double_negation() {
+        let inner = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(1)),
+            Value::Constant(Constant::Num(2)),
+        );
+        let double_neg = BoolExp::not(BoolExp::not(inner.clone()));
+        assert_eq!(double_neg, inner);
+    }
+
+    #[test]
+    fn test_normalize_join_commuted_eq() {
+        // BoolExp::cmp(Eq, a, b) and BoolExp::cmp(Eq, b, a) should be equal after normalization
+        let mut v1 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        let v2 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(5)),
+        ));
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+    }
+
+    #[test]
+    fn test_normalize_join_gt_vs_lt() {
+        // BoolExp::cmp(Gt, a, b) and BoolExp::cmp(Lt, b, a) should be equal after normalization
+        let mut v1 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Gt,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(5)),
+        ));
+        let v2 = Value::BoolExp(BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        ));
+        assert_eq!(v1.join(&v2), JoinResult::Unchanged);
     }
 }
