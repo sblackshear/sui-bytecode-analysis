@@ -4,47 +4,47 @@ expression: output
 ---
 dynamic_fields::df_add(p0: &mut Registry, p1: u64, p2: u64)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 dynamic_fields::df_mutate(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 dynamic_fields::df_remove(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 dynamic_fields::df_remove_if_exists(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 dynamic_fields::df_write_inner_field(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}.f
+    p0.{p1}.f
 
 dynamic_fields::dof_add(p0: &mut Registry, p1: u64, p2: Child)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 dynamic_fields::dof_mutate(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}.v
+    p0.{p1}.v
 
 dynamic_fields::dof_remove(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 dynamic_fields::dof_write_field_via_ref(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}.data.x
-    p0.{Env(p1)}.data.y
+    p0.{p1}.data.x
+    p0.{p1}.data.y
 
 dynamic_fields::dof_write_multiple_fields(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}.count
-    p0.{Env(p1)}.data.x
-    p0.{Env(p1)}.data.y
+    p0.{p1}.count
+    p0.{p1}.data.x
+    p0.{p1}.data.y
 
 dynamic_fields::dof_write_nested_field(p0: &mut Registry, p1: u64)
   writes:
-    p0.{Env(p1)}.data.x
+    p0.{p1}.data.x

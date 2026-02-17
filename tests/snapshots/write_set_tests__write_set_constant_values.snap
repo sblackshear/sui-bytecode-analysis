@@ -22,7 +22,7 @@ constant_values::df_add_key_via_local(p0: &mut Registry)
 
 constant_values::df_add_runtime_key(p0: &mut Registry, p1: u64, p2: u64)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 constant_values::df_add_two_keys(p0: &mut Registry)
   writes:
@@ -43,7 +43,7 @@ constant_values::dof_add_const_key(p0: &mut Registry, p1: Child)
 
 constant_values::dof_add_runtime_key(p0: &mut Registry, p1: u64, p2: Child)
   writes:
-    p0.{Env(p1)}
+    p0.{p1}
 
 constant_values::dof_mutate_const_key(p0: &mut Registry)
   writes:
@@ -65,7 +65,7 @@ constant_values::vec_mutate_field_const_index(p0: &mut vector<Point>)
 
 constant_values::vec_mutate_field_runtime_index(p0: &mut vector<Point>, p1: u64)
   writes:
-    p0[Env(p1)].x
+    p0[p1].x
 
 constant_values::vec_mutate_two_fields_const(p0: &mut vector<Point>)
   writes:
@@ -86,7 +86,7 @@ constant_values::vec_set_literal_index(p0: &mut vector<u64>)
 
 constant_values::vec_set_runtime_index(p0: &mut vector<u64>, p1: u64)
   writes:
-    p0[Env(p1)]
+    p0[p1]
 
 constant_values::vec_set_two_indices(p0: &mut vector<u64>)
   writes:

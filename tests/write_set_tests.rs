@@ -10,7 +10,7 @@
 //! New `.move` files added to `tests/write_set_fixtures/sources/` are picked up
 //! automatically — no test code changes needed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use move_binary_format::CompiledModule;
@@ -18,7 +18,7 @@ use move_stackless_bytecode_2::ast;
 use move_symbol_pool::Symbol;
 use sui_bytecode_analysis::call_graph::{CallGraph, FunctionId};
 use sui_bytecode_analysis::dataflow::analyses::write_set;
-use sui_bytecode_analysis::{dependency, display};
+use sui_bytecode_analysis::{dependency, display, entrypoints};
 use sui_move_build::BuildConfig;
 
 // ── Compilation helpers ─────────────────────────────────────────────────────
@@ -208,4 +208,84 @@ fn test_write_set_interprocedural() {
     if !output.is_empty() {
         insta::assert_snapshot!("write_set_interprocedural", output);
     }
+}
+
+// ── Entrypoint-filtered tests ───────────────────────────────────────────────
+
+/// Format only entrypoint functions in a module (mirrors CLI `SummarizePackage` behavior).
+fn format_module_entrypoints_only(
+    bytecode: &ast::StacklessBytecode,
+    modules: &[CompiledModule],
+    module_name: &str,
+    all_entrypoints: &BTreeSet<FunctionId>,
+) -> String {
+    let compiled_module = modules
+        .iter()
+        .find(|m| m.self_id().name().as_str() == module_name)
+        .unwrap_or_else(|| panic!("compiled module not found for {}", module_name));
+
+    let mut out = String::new();
+    for pkg in &bytecode.packages {
+        for (mname, module) in &pkg.modules {
+            if mname.as_str() == module_name {
+                let mut func_names: Vec<&Symbol> = module.functions.keys().collect();
+                func_names.sort_by_key(|s| s.as_str());
+                for fname in func_names {
+                    let func = &module.functions[fname];
+                    if func.basic_blocks.is_empty() {
+                        continue;
+                    }
+
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: pkg.address,
+                        name: *mname,
+                    };
+                    let func_id = (module_id, *fname);
+
+                    let is_entrypoint = all_entrypoints.contains(&func_id);
+                    if !is_entrypoint {
+                        continue;
+                    }
+
+                    let (_, num_params) =
+                        display::resolve_params(compiled_module, fname.as_str(), module_name);
+                    let summary = write_set::analyze(func, num_params, module_id, *fname, None);
+                    let text = display::format_summary_pretty(
+                        &summary,
+                        module_name,
+                        fname.as_str(),
+                        compiled_module,
+                    );
+                    out.push_str(&text);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Regression test: `public(package)` functions must NOT appear as entrypoints.
+///
+/// The `visibility` fixture defines:
+/// - `public fun increment`       → entrypoint (public)
+/// - `entry fun reset`            → entrypoint (entry)
+/// - `public(package) fun bump_score` → NOT an entrypoint
+/// - `fun internal_set`           → NOT an entrypoint (private)
+///
+/// Only `increment` and `reset` should appear in the snapshot.
+#[test]
+fn test_write_set_entrypoint_visibility() {
+    let modules = compile_fixture();
+    let bytecode = to_stackless(modules.clone());
+
+    let entrypoint_map = entrypoints::analyze(&modules).expect("entrypoint analysis");
+    let all_eps = entrypoints::all_entrypoints(&entrypoint_map);
+
+    let output = format_module_entrypoints_only(&bytecode, &modules, "visibility", &all_eps);
+    assert!(
+        !output.is_empty(),
+        "expected entrypoint output for visibility module"
+    );
+    insta::assert_snapshot!("write_set_entrypoint_visibility", output);
 }

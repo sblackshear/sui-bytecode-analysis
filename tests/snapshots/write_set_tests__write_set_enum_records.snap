@@ -32,7 +32,7 @@ enum_records::enum_mutate_field(p0: &mut Container)
 
 enum_records::enum_param_field(p0: u64, p1: &mut Container)
   writes:
-    p1.{Env(p0)}
+    p1.{p0}
 
 enum_records::enum_pending_const(p0: &mut Container)
   writes:
