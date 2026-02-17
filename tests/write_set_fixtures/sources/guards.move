@@ -94,4 +94,56 @@ module test_addr::guards {
         // The analysis sees the call return as Unknown
         true
     }
+
+    // ── Sender-check guards (common Sui pattern) ─────────────────────
+
+    // `assert!(ctx.sender() == admin)` before writing.
+    // Intraprocedurally ctx.sender() is an opaque call → guard has unknown.
+    // Interprocedurally, the native model returns Env(ctx.sender).
+    // Expected (intra): p0.value when (p1 == _)
+    public fun sender_check_assert(
+        c: &mut Counter,
+        admin: address,
+        ctx: &mut sui::tx_context::TxContext,
+    ) {
+        assert!(ctx.sender() == admin);
+        c.value = 1;
+    }
+
+    // `if (ctx.sender() == admin) { write }` — branch form.
+    // Expected (intra): p0.value when (p1 == _)
+    public fun sender_check_branch(
+        c: &mut Counter,
+        admin: address,
+        ctx: &mut sui::tx_context::TxContext,
+    ) {
+        if (ctx.sender() == admin) {
+            c.value = 1;
+        };
+    }
+
+    // `if (ctx.sender() != admin) { return }; write` — early-return form.
+    // Expected (intra): p0.value when (!(p1 != _))
+    public fun sender_check_early_return(
+        c: &mut Counter,
+        admin: address,
+        ctx: &mut sui::tx_context::TxContext,
+    ) {
+        if (ctx.sender() != admin) { return };
+        c.value = 1;
+    }
+
+    // Sender check + additional boolean guard.
+    // Expected (intra): p0.value when ((true == p2) && (p1 == _))
+    public fun sender_check_plus_flag(
+        c: &mut Counter,
+        admin: address,
+        flag: bool,
+        ctx: &mut sui::tx_context::TxContext,
+    ) {
+        assert!(ctx.sender() == admin);
+        if (flag) {
+            c.value = 1;
+        };
+    }
 }

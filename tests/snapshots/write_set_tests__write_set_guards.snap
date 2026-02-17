@@ -1,5 +1,6 @@
 ---
 source: tests/write_set_tests.rs
+assertion_line: 132
 expression: output
 ---
 guards::assertion_guard(p0: &mut Counter)
@@ -35,6 +36,22 @@ guards::mixed_writes(p0: &mut Counter, p1: bool)
 guards::nested_conditionals(p0: &mut Counter, p1: bool, p2: bool)
   writes:
     p0.value when ((true == p1) && (true == p2))
+
+guards::sender_check_assert(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (p1 == _)
+
+guards::sender_check_branch(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (p1 == _)
+
+guards::sender_check_early_return(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (!(p1 != _))
+
+guards::sender_check_plus_flag(p0: &mut Counter, p1: address, p2: bool, p3: &mut tx_context::TxContext)
+  writes:
+    p0.value when ((true == p2) && (p1 == _))
 
 guards::unknown_bool
 

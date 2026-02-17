@@ -1,5 +1,6 @@
 ---
 source: tests/write_set_tests.rs
+assertion_line: 209
 expression: output
 ---
 interprocedural::call_chained(p0: &mut Obj)
@@ -23,6 +24,14 @@ interprocedural::quadruple(p0: u64)
 interprocedural::send_obj(p0: Obj, p1: address)
   Owned:
     Obj (from p0)
+
+interprocedural::sender_guard_assert(p0: &mut Obj, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (p1 == _)
+
+interprocedural::sender_guard_early_return(p0: &mut Obj, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (!(p1 != _))
 
 interprocedural::set_quadruple(p0: &mut Obj, p1: u64)
   writes:
