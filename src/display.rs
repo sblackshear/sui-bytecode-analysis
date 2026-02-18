@@ -17,7 +17,7 @@ use crate::access_path::{AccessPath, Offset, Root};
 use crate::dataflow::analyses::write_set::{FunctionSummary, Guard};
 use crate::taint_spec::SinkKind;
 use crate::trace::TaintReport;
-use crate::value::{BoolExp, Value};
+use crate::value::{BoolExp, CmpOp, Constant, Simplified, Value};
 
 // =============================================================================
 // Path formatting
@@ -59,15 +59,7 @@ fn format_offset_pretty(out: &mut String, offset: &Offset) {
 fn format_value_pretty(value: &Value) -> String {
     match value {
         Value::Constant(c) => format!("{}", c),
-        Value::Env(path) => {
-            // For simple Env(Formal(i)) references, show just the path
-            // (e.g., "p1" instead of "Env(p1)") for readability.
-            if path.offsets().is_empty() {
-                format_path_pretty(path)
-            } else {
-                format!("Env({})", format_path_pretty(path))
-            }
-        }
+        Value::Env(path) => format_path_pretty(path),
         Value::FreshUID(_) => "@UID".to_string(),
         Value::Record(map) => {
             if map.is_empty() {
@@ -86,7 +78,33 @@ fn format_value_pretty(value: &Value) -> String {
 }
 
 fn format_bool_exp_pretty(b: &BoolExp) -> String {
+    match b.simplify() {
+        Simplified::True => "true".to_string(),
+        Simplified::False => "false".to_string(),
+        Simplified::Expr(simplified) => format_simplified_bool_exp(&simplified),
+    }
+}
+
+fn format_simplified_bool_exp(b: &BoolExp) -> String {
     match b {
+        // Display coercion patterns concisely
+        BoolExp::Cmp(CmpOp::Eq, lhs, rhs) if is_bool_const(lhs, true) => format_value_pretty(rhs),
+        BoolExp::Cmp(CmpOp::Eq, lhs, rhs) if is_bool_const(rhs, true) => format_value_pretty(lhs),
+        BoolExp::Cmp(CmpOp::Neq, lhs, rhs) if is_bool_const(lhs, true) => {
+            format!("(!{})", format_value_pretty(rhs))
+        }
+        BoolExp::Cmp(CmpOp::Neq, lhs, rhs) if is_bool_const(rhs, true) => {
+            format!("(!{})", format_value_pretty(lhs))
+        }
+        BoolExp::Cmp(CmpOp::Eq, lhs, rhs) if is_bool_const(lhs, false) => {
+            format!("(!{})", format_value_pretty(rhs))
+        }
+        BoolExp::Cmp(CmpOp::Eq, lhs, rhs) if is_bool_const(rhs, false) => {
+            format!("(!{})", format_value_pretty(lhs))
+        }
+        BoolExp::Cmp(CmpOp::Neq, lhs, rhs) if is_bool_const(lhs, false) => format_value_pretty(rhs),
+        BoolExp::Cmp(CmpOp::Neq, lhs, rhs) if is_bool_const(rhs, false) => format_value_pretty(lhs),
+        // Normal cases
         BoolExp::Cmp(op, lhs, rhs) => {
             format!(
                 "({} {} {})",
@@ -113,25 +131,33 @@ fn format_bool_exp_pretty(b: &BoolExp) -> String {
     }
 }
 
-/// Pretty-format a guard's conditions.
+fn is_bool_const(v: &Value, expected: bool) -> bool {
+    matches!(v, Value::Constant(Constant::Bool(b)) if *b == expected)
+}
+
+/// Pretty-format a guard's conditions with simplification.
 ///
-/// - Unconditional → should not be called (caller checks `is_unconditional()`)
-/// - Fully known: `(clause1 && clause2)`
-/// - Unknown only: `<unknown>`
-/// - Mixed: `(clause1 && <unknown>)`
-fn format_guard_pretty(guard: &Guard) -> String {
-    let mut parts: Vec<String> = guard
-        .clauses
-        .iter()
-        .map(|b| format_bool_exp_pretty(b))
-        .collect();
+/// Returns `None` if the guard is effectively unconditional after simplification
+/// (all clauses simplify to true and no unknown). Returns `Some("false")` if any
+/// clause simplifies to false.
+fn format_guard_pretty(guard: &Guard) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for b in &guard.clauses {
+        match b.simplify() {
+            Simplified::True => continue,
+            Simplified::False => return Some("false".to_string()),
+            Simplified::Expr(e) => parts.push(format_simplified_bool_exp(&e)),
+        }
+    }
     if guard.has_unknown {
         parts.push("<unknown>".to_string());
     }
-    if parts.len() == 1 {
-        parts.into_iter().next().unwrap()
+    if parts.is_empty() {
+        None
+    } else if parts.len() == 1 {
+        Some(parts.into_iter().next().unwrap())
     } else {
-        format!("({})", parts.join(" && "))
+        Some(format!("({})", parts.join(" && ")))
     }
 }
 
@@ -342,7 +368,10 @@ pub fn format_summary_pretty(
             if guard.is_unconditional() {
                 writeln!(out, "    {}", path_str).unwrap();
             } else {
-                writeln!(out, "    {} when {}", path_str, format_guard_pretty(guard)).unwrap();
+                match format_guard_pretty(guard) {
+                    None => writeln!(out, "    {}", path_str).unwrap(),
+                    Some(s) => writeln!(out, "    {} when {}", path_str, s).unwrap(),
+                }
             }
         }
     }

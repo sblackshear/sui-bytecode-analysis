@@ -40,7 +40,7 @@ use crate::dataflow::analyses::base_state::{
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, SetDomain};
 use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
-use crate::value::{BoolExp, BytecodeLoc, Value};
+use crate::value::{BoolExp, BytecodeLoc, Simplified, Value};
 
 type Type = normalized::Type<Symbol>;
 
@@ -112,13 +112,23 @@ impl Guard {
     }
 
     /// Substitute formal parameters in all clauses with actual argument values.
+    ///
+    /// Tautological clauses (those that simplify to `True` after substitution)
+    /// are dropped. The original substituted form is kept for non-tautological
+    /// clauses to preserve structural consistency for `BTreeSet` operations.
     pub fn substitute(&self, arg_values: &[Value]) -> Guard {
+        let mut clauses = BTreeSet::new();
+        for b in &self.clauses {
+            let substituted = b.substitute(arg_values);
+            match substituted.simplify() {
+                Simplified::True => { /* drop tautological clause */ }
+                Simplified::False | Simplified::Expr(_) => {
+                    clauses.insert(substituted);
+                }
+            }
+        }
         Guard {
-            clauses: self
-                .clauses
-                .iter()
-                .map(|b| b.substitute(arg_values))
-                .collect(),
+            clauses,
             has_unknown: self.has_unknown,
             top: self.top,
         }
