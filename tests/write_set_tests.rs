@@ -122,7 +122,10 @@ fn test_write_set_all_modules() {
 
     for module_name in &move_files {
         // Skip interprocedural-only modules from intraprocedural tests
-        if module_name == "interprocedural" || module_name == "interproc_dynamic" {
+        if module_name == "interprocedural"
+            || module_name == "interproc_dynamic"
+            || module_name == "interproc_guards"
+        {
             continue;
         }
         let output = format_module(&bytecode, &modules, module_name);
@@ -213,6 +216,12 @@ fn test_write_set_interprocedural() {
         format_module_interprocedural(&bytecode, &modules, "interproc_dynamic", &summaries);
     if !output_dynamic.is_empty() {
         insta::assert_snapshot!("write_set_interproc_dynamic", output_dynamic);
+    }
+
+    let output_guards =
+        format_module_interprocedural(&bytecode, &modules, "interproc_guards", &summaries);
+    if !output_guards.is_empty() {
+        insta::assert_snapshot!("write_set_interproc_guards", output_guards);
     }
 }
 
