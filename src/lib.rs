@@ -27,6 +27,7 @@ pub mod graphql;
 pub mod native_models;
 pub mod object_metadata;
 pub mod package_diff;
+pub mod permission_objects;
 pub mod runner;
 pub mod stub_generator;
 pub mod taint_spec;

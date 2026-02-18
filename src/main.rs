@@ -13,6 +13,7 @@ use sui_bytecode_analysis::{
     corpus,
     dataflow::analyses::{taint, write_set},
     dependency, display, entrypoints, graphql, native_models, object_metadata, package_diff,
+    permission_objects,
 };
 use sui_types::base_types::ObjectID;
 
@@ -189,6 +190,17 @@ fn run_summarize_package(
             println!("  Ownership: {}", ownerships.join(", "));
             println!("  Singleton: {}", metadata.singleton);
             println!("  Dynamic fields: {}", metadata.dynamic_fields);
+        }
+        println!();
+    }
+
+    // Get permission objects (capabilities and hot potatoes)
+    let permissions = permission_objects::analyze(&modules);
+    if !permissions.is_empty() {
+        println!("=== Permission Objects ===");
+        for (type_id, kind) in &permissions {
+            println!("{}::{}", type_id.module_id.name, type_id.type_name);
+            println!("  Kind: {}", kind);
         }
         println!();
     }
