@@ -413,12 +413,13 @@ pub fn base_read_ref(base: &mut BaseState, lhs: &[Register], args: &[Trivial]) {
     }
 }
 
-/// Handle `FreezeRef`: pass through aliases, value becomes Unknown.
+/// Handle `FreezeRef`: pass through aliases and values (identity preserved).
 pub fn base_freeze_ref(base: &mut BaseState, lhs: &[Register], args: &[Trivial]) {
     if let (Some(r), Some(base_arg)) = (lhs.first(), args.first()) {
         let aliases = resolve_trivial(base, base_arg);
+        let val = resolve_value(base, base_arg);
         base.reg_aliases.insert(r.name, aliases);
-        base.reg_values.insert(r.name, Value::Unknown);
+        base.reg_values.insert(r.name, val);
     }
 }
 

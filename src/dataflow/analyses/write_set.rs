@@ -1596,9 +1596,17 @@ pub fn analyze_interprocedural(
 
     let mut summaries: BTreeMap<FunctionId, FunctionSummary> = native_summaries;
 
+    // Preserve hand-crafted native models: if a function already has a
+    // native summary (e.g. the public tx_context wrappers), skip it
+    // during interprocedural analysis so the body doesn't overwrite it.
+    let native_keys: BTreeSet<FunctionId> = summaries.keys().cloned().collect();
+
     for item in call_graph.topological_order() {
         match item {
             TopologicalItem::Single(func_id) => {
+                if native_keys.contains(&func_id) {
+                    continue;
+                }
                 if let Some(&(func, num_params, ref module_id, func_name)) =
                     func_lookup.get(&func_id)
                 {
@@ -1619,6 +1627,9 @@ pub fn analyze_interprocedural(
                 let scc_set: std::collections::BTreeSet<FunctionId> =
                     scc.functions.iter().cloned().collect();
                 for func_id in &scc.functions {
+                    if native_keys.contains(func_id) {
+                        continue;
+                    }
                     if let Some(&(func, num_params, ref module_id, func_name)) =
                         func_lookup.get(func_id)
                     {

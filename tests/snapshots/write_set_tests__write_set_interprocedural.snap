@@ -27,11 +27,11 @@ interprocedural::send_obj(p0: Obj, p1: address)
 
 interprocedural::sender_guard_assert(p0: &mut Obj, p1: address, p2: &mut tx_context::TxContext)
   writes:
-    p0.value when (p1 == _)
+    p0.value when (p1 == Env(p2.sender))
 
 interprocedural::sender_guard_early_return(p0: &mut Obj, p1: address, p2: &mut tx_context::TxContext)
   writes:
-    p0.value when (!(p1 != _))
+    p0.value when (!(p1 != Env(p2.sender)))
 
 interprocedural::set_quadruple(p0: &mut Obj, p1: u64)
   writes:

@@ -197,38 +197,53 @@ pub fn build_native_summaries() -> BTreeMap<FunctionId, FunctionSummary> {
     m.insert(fid(sui, "transfer", "freeze_object_impl"), ret(vec![]));
     m.insert(fid(sui, "transfer", "receive_impl"), ret(vec![UNK]));
 
-    // ── 0x2::tx_context (all parameterless VM intrinsics) ───────────────
+    // ── 0x2::tx_context ─────────────────────────────────────────────────
+    // Public wrappers take &TxContext (Formal(0)), so ghost-field reads
+    // survive substitution during interprocedural analysis. The zero-arg
+    // native_* intrinsics are demoted to UNK.
     m.insert(
-        fid(sui, "tx_context", "native_sender"),
+        fid(sui, "tx_context", "sender"),
         ret(vec![env_field(0, "sender")]),
     );
     m.insert(
-        fid(sui, "tx_context", "native_epoch"),
+        fid(sui, "tx_context", "epoch"),
         ret(vec![env_field(0, "epoch")]),
     );
     m.insert(
-        fid(sui, "tx_context", "native_epoch_timestamp_ms"),
+        fid(sui, "tx_context", "epoch_timestamp_ms"),
         ret(vec![env_field(0, "epoch_timestamp_ms")]),
     );
-    m.insert(fid(sui, "tx_context", "fresh_id"), ret(vec![UNK]));
     m.insert(
-        fid(sui, "tx_context", "native_rgp"),
+        fid(sui, "tx_context", "reference_gas_price"),
         ret(vec![env_field(0, "rgp")]),
     );
     m.insert(
-        fid(sui, "tx_context", "native_gas_price"),
+        fid(sui, "tx_context", "gas_price"),
         ret(vec![env_field(0, "gas_price")]),
     );
-    m.insert(fid(sui, "tx_context", "native_ids_created"), ret(vec![UNK]));
     m.insert(
-        fid(sui, "tx_context", "native_gas_budget"),
+        fid(sui, "tx_context", "gas_budget"),
         ret(vec![env_field(0, "gas_budget")]),
     );
-    m.insert(fid(sui, "tx_context", "last_created_id"), ret(vec![UNK]));
     m.insert(
-        fid(sui, "tx_context", "native_sponsor"),
+        fid(sui, "tx_context", "sponsor"),
         ret(vec![env_field(0, "sponsor")]),
     );
+    // Zero-arg native intrinsics (demoted to UNK)
+    m.insert(fid(sui, "tx_context", "native_sender"), ret(vec![UNK]));
+    m.insert(fid(sui, "tx_context", "native_epoch"), ret(vec![UNK]));
+    m.insert(
+        fid(sui, "tx_context", "native_epoch_timestamp_ms"),
+        ret(vec![UNK]),
+    );
+    m.insert(fid(sui, "tx_context", "native_rgp"), ret(vec![UNK]));
+    m.insert(fid(sui, "tx_context", "native_gas_price"), ret(vec![UNK]));
+    m.insert(fid(sui, "tx_context", "native_gas_budget"), ret(vec![UNK]));
+    m.insert(fid(sui, "tx_context", "native_sponsor"), ret(vec![UNK]));
+    // Other tx_context natives (unchanged)
+    m.insert(fid(sui, "tx_context", "fresh_id"), ret(vec![UNK]));
+    m.insert(fid(sui, "tx_context", "native_ids_created"), ret(vec![UNK]));
+    m.insert(fid(sui, "tx_context", "last_created_id"), ret(vec![UNK]));
     m.insert(fid(sui, "tx_context", "replace"), ret(vec![]));
     m.insert(fid(sui, "tx_context", "derive_id"), ret(vec![UNK]));
 

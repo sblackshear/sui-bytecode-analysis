@@ -114,14 +114,28 @@ module test_addr::interproc_guards {
     }
 
     /// Sender-guard assert + write in callee, propagated to caller.
-    /// ctx.sender() is opaque (framework function not in analysis packages),
-    /// so the guard clause has Unknown on one side: (p1 == _).
-    /// Expected: p0.value when (p1 == _)
+    /// ctx.sender() resolves via the native model to Env(ctx.sender).
+    /// Expected: p0.value when (p1 == Env(p2.sender))
     public fun call_assert_admin(
         c: &mut Counter,
         admin: address,
         ctx: &mut sui::tx_context::TxContext,
     ) {
         admin_set(c, admin, ctx);
+    }
+
+    /// Regression: FreezeRef (&mut → &) must preserve tracked values.
+    /// ctx.epoch() expects &TxContext but ctx is &mut TxContext, so the
+    /// compiler inserts a FreezeRef coercion. The value identity must
+    /// survive the coercion for the guard to show Env(p1.epoch).
+    /// Expected: p0.value when (Env(p1.epoch) < p2)
+    public fun freeze_ref_epoch_guard(
+        c: &mut Counter,
+        ctx: &mut sui::tx_context::TxContext,
+        min_epoch: u64,
+    ) {
+        if (ctx.epoch() < min_epoch) {
+            c.value = 1;
+        };
     }
 }
