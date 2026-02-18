@@ -1,0 +1,65 @@
+---
+source: tests/write_set_tests.rs
+expression: output_guards
+---
+interproc_guards::admin_set(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (p1 == Env(p2.sender))
+
+interproc_guards::call_assert_admin(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
+  writes:
+    p0.value when (p1 == Env(p2.sender))
+
+interproc_guards::call_guarded(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+interproc_guards::call_resolved_guard(p0: &mut Counter)
+  writes:
+    p0.value when (true == true)
+
+interproc_guards::call_threshold(p0: &mut Counter, p1: u64)
+  writes:
+    p0.label when (Env(p0.value) < p1)
+
+interproc_guards::caller_and_callee_guard(p0: &mut Counter, p1: bool, p2: bool)
+  writes:
+    p0.value when ((true == p1) && (true == p2))
+
+interproc_guards::caller_guard_unconditional_callee(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+interproc_guards::chained_guarded(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+interproc_guards::freeze_ref_epoch_guard(p0: &mut Counter, p1: &mut tx_context::TxContext, p2: u64)
+  writes:
+    p0.value when (Env(p1.epoch) < p2)
+
+interproc_guards::guarded_set(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+interproc_guards::inner_guarded(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+interproc_guards::middle_guarded(p0: &mut Counter, p1: bool)
+  writes:
+    p0.value when (true == p1)
+
+interproc_guards::opaque_bool
+
+interproc_guards::resolved_guarded_set(p0: &mut Counter)
+  writes:
+    p0.value when (true == true)
+
+interproc_guards::threshold_set(p0: &mut Counter, p1: u64)
+  writes:
+    p0.label when (Env(p0.value) < p1)
+
+interproc_guards::unconditional_set(p0: &mut Counter)
+  writes:
+    p0.value

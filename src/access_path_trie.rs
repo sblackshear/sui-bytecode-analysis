@@ -77,6 +77,22 @@ impl<T: AbstractDomain + Clone> TrieNode<T> {
         self.data.is_none() && self.children.is_empty()
     }
 
+    /// Assert structural invariant (debug builds only): Wildcard children
+    /// must be leaf nodes (no children of their own).
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_valid(&self) {
+        for (offset, child) in &self.children {
+            if *offset == Offset::Wildcard {
+                debug_assert!(
+                    child.children.is_empty(),
+                    "Wildcard node must have no children, but found: {:?}",
+                    child.children.keys().collect::<Vec<_>>()
+                );
+            }
+            child.debug_assert_valid();
+        }
+    }
+
     /// Navigate to a child by offset, returning a reference if it exists.
     pub fn get_offset(&self, offset: &Offset) -> Option<&TrieNode<T>> {
         self.children.get(offset)
@@ -131,6 +147,17 @@ impl<T: AbstractDomain + Clone> AbstractDomain for TrieNode<T> {
                     changed = changed.combine(my_child.join(other_child));
                 }
                 None => {
+                    // If an unknown-keyed sibling of the same kind already exists,
+                    // merge into it instead of inserting a concrete key that
+                    // widening would immediately collapse.
+                    if let Some(unknown_key) = offset.with_unknown_value() {
+                        if *offset != unknown_key {
+                            if let Some(unknown_sibling) = self.children.get_mut(&unknown_key) {
+                                changed = changed.combine(unknown_sibling.join(other_child));
+                                continue;
+                            }
+                        }
+                    }
                     self.children.insert(offset.clone(), other_child.clone());
                     changed = JoinResult::Changed;
                 }
@@ -161,17 +188,17 @@ impl<T: AbstractDomain + Clone> AbstractDomain for TrieNode<T> {
                         merged.join(&child);
                     }
                 }
-                // Merge with any existing Unknown-keyed child (if one of the
-                // collapsed children already was Unknown).
+                // Re-insert the merged child under the unknown key.
+                // Track whether the widening actually changed content.
                 match self.children.get_mut(&unknown_key) {
                     Some(existing) => {
-                        existing.join(&merged);
+                        changed = changed.combine(existing.join(&merged));
                     }
                     None => {
                         self.children.insert(unknown_key, merged);
+                        changed = JoinResult::Changed;
                     }
                 }
-                changed = JoinResult::Changed;
             }
         }
         changed
@@ -207,6 +234,15 @@ impl<T: AbstractDomain + Clone> AccessPathTrie<T> {
     /// Return `true` if the trie contains no entries.
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
+    }
+
+    /// Assert structural invariant (debug builds only): no Wildcard node
+    /// has children.
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_valid(&self) {
+        for node in self.roots.values() {
+            node.debug_assert_valid();
+        }
     }
 
     /// Return a reference to the roots map.
@@ -349,6 +385,13 @@ fn update_node<T: AbstractDomain + Clone>(
         }
         return;
     }
+    // Wildcard means "some unknown field" — it must be terminal.
+    debug_assert!(
+        offsets[0] != Offset::Wildcard || offsets.len() == 1,
+        "Wildcard offset must be terminal, but found {} trailing offsets: {:?}",
+        offsets.len() - 1,
+        &offsets[1..]
+    );
     let child = node
         .children
         .entry(offsets[0].clone())
@@ -820,5 +863,46 @@ mod tests {
         // Vector indices should be widened.
         let widened = AccessPath::new(Root::formal(0), vec![Offset::vector_index_unknown()]);
         assert!(trie1.get_access_path(&widened).is_some());
+    }
+
+    #[test]
+    fn test_widening_subsumes_concrete_after_unknown_exists() {
+        use crate::value::Value;
+
+        // Create a trie with Formal(0)[_].left (already widened).
+        let mut trie1 = AccessPathTrie::new();
+        let widened_ap = AccessPath::new(
+            Root::formal(0),
+            vec![Offset::vector_index_unknown(), Offset::field(sym("left"))],
+        );
+        trie1.update_access_path(widened_ap.clone(), Val(1), true);
+
+        // Create a trie with Formal(0)[Env(Formal(0).right)].left (concrete key).
+        let concrete_key = Value::Env(AccessPath::new(
+            Root::formal(0),
+            vec![Offset::field(sym("right"))],
+        ));
+        let mut trie2 = AccessPathTrie::new();
+        let concrete_ap = AccessPath::new(
+            Root::formal(0),
+            vec![
+                Offset::vector_index(concrete_key),
+                Offset::field(sym("left")),
+            ],
+        );
+        trie2.update_access_path(concrete_ap, Val(1), true);
+
+        // Joining should report Unchanged — the concrete key is subsumed by [_].
+        let result = trie1.join(&trie2);
+        assert_eq!(
+            result,
+            JoinResult::Unchanged,
+            "Concrete key should be subsumed by existing unknown sibling"
+        );
+
+        // The trie should still have exactly one VectorIndex child (the unknown one).
+        let node = trie1.roots().get(&Root::formal(0)).unwrap();
+        assert_eq!(node.children().len(), 1);
+        assert!(trie1.get_access_path(&widened_ap).is_some());
     }
 }

@@ -101,4 +101,32 @@ module test_addr::interprocedural {
     public fun delegate_transfer(obj: Obj, recipient: address) {
         send_obj(obj, recipient);
     }
+
+    // ── Sender-check guards (interprocedural) ────────────────────
+    // ctx.sender() flows through the framework wrapper into
+    // native_sender, which we model as returning Env(p0.sender).
+    // The interprocedural analysis should substitute p0 → ctx,
+    // producing a guard like (p1 == Env(ctx.sender)).
+
+    // Assert form: assert!(ctx.sender() == admin); then write.
+    // Expected: p0.value when (p1 == Env(p2.sender))
+    public fun sender_guard_assert(
+        obj: &mut Obj,
+        admin: address,
+        ctx: &mut TxContext,
+    ) {
+        assert!(ctx.sender() == admin);
+        obj.value = 1;
+    }
+
+    // Early-return form: if (ctx.sender() != admin) { return };
+    // Expected: p0.value when (!(p1 != Env(p2.sender)))
+    public fun sender_guard_early_return(
+        obj: &mut Obj,
+        admin: address,
+        ctx: &mut TxContext,
+    ) {
+        if (ctx.sender() != admin) { return };
+        obj.value = 1;
+    }
 }

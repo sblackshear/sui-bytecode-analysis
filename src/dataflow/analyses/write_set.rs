@@ -17,7 +17,7 @@
 //! `apply_summary`, enabling precise propagation of writes, ownership flows,
 //! and values across function boundaries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use move_binary_format::normalized;
@@ -25,16 +25,22 @@ use move_core_types::account_address::AccountAddress;
 use move_symbol_pool::Symbol;
 
 use move_stackless_bytecode_2::ast::{
-    DataOp, Function, Instruction, Label, LocalId, LocalOp, RValue, RegId, Register, Trivial,
+    DataOp, Function, Instruction, Label, RValue, Register, Trivial,
 };
 
 use crate::access_path::{AccessPath, Offset, Root};
 use crate::access_path_trie::AccessPathTrie;
 use crate::call_graph::FunctionId;
+use crate::dataflow::analyses::base_state::{
+    AliasSet, BaseState, base_assign_constant, base_assign_local, base_assign_primitive,
+    base_assign_trivial, base_drop, base_field_borrow, base_freeze_ref, base_fresh_results,
+    base_pack, base_read_ref, base_store_loc, base_unpack, base_unpack_variant, base_vec_borrow,
+    initial_base_state, is_by_value, is_mut_ref, resolve_trivial, resolve_value,
+};
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
-use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
+use crate::dataflow::domains::{AbstractDomain, JoinResult, SetDomain};
 use crate::object_metadata::{Ownership, TRANSFER_SPECS, sui_addr};
-use crate::value::{BytecodeLoc, Value};
+use crate::value::{BoolExp, BytecodeLoc, Value};
 
 type Type = normalized::Type<Symbol>;
 
@@ -55,55 +61,133 @@ impl AbstractDomain for Tracked {
 }
 
 // =============================================================================
-// Alias set
+// Guard domain
 
-/// A set of access paths that a register or local may point to.
-pub type AliasSet = SetDomain<AccessPath>;
+/// A guard represents the conditions under which a write occurs.
+///
+/// Modeled as a CNF conjunction of known `BoolExp` clauses plus a flag
+/// indicating whether at least one unresolvable condition also guards the write.
+///
+/// Three distinct states:
+/// - `{ clauses: {}, has_unknown: false }` = **unconditional** — write always happens
+/// - `{ clauses: {a, b}, has_unknown: false }` = **fully known** — write happens when `a AND b`
+/// - `{ clauses: {a}, has_unknown: true }` = **partially known** — `a AND <unknown>`
+/// - `{ clauses: {}, has_unknown: true }` = **fully unknown** — guarded but we can't name the condition
+///
+/// **Join = set intersection + boolean AND**: only clauses on ALL paths survive,
+/// and `has_unknown` survives only if both paths had it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guard {
+    pub clauses: BTreeSet<BoolExp>,
+    pub has_unknown: bool,
+    /// Lattice top: "no information yet" (unvisited block).
+    /// `join(top, x) = x` for any `x`. This is needed because the Guard
+    /// lattice goes downward via intersection, so the identity element
+    /// for join is the universal set — which we represent with this flag.
+    top: bool,
+}
+
+impl Guard {
+    /// An unconditional guard — the write always happens.
+    pub fn unconditional() -> Self {
+        Guard {
+            clauses: BTreeSet::new(),
+            has_unknown: false,
+            top: false,
+        }
+    }
+
+    /// Lattice top: identity for intersection join (unvisited-block sentinel).
+    fn top() -> Self {
+        Guard {
+            clauses: BTreeSet::new(),
+            has_unknown: false,
+            top: true,
+        }
+    }
+
+    /// Whether this guard is unconditional (no clauses, no unknown).
+    pub fn is_unconditional(&self) -> bool {
+        !self.top && self.clauses.is_empty() && !self.has_unknown
+    }
+
+    /// Substitute formal parameters in all clauses with actual argument values.
+    pub fn substitute(&self, arg_values: &[Value]) -> Guard {
+        Guard {
+            clauses: self
+                .clauses
+                .iter()
+                .map(|b| b.substitute(arg_values))
+                .collect(),
+            has_unknown: self.has_unknown,
+            top: self.top,
+        }
+    }
+}
+
+impl AbstractDomain for Guard {
+    fn join(&mut self, other: &Self) -> JoinResult {
+        // Top is the identity: join(top, x) = x.
+        if self.top {
+            if other.top {
+                return JoinResult::Unchanged;
+            }
+            *self = other.clone();
+            return JoinResult::Changed;
+        }
+        if other.top {
+            return JoinResult::Unchanged;
+        }
+        let new_clauses: BTreeSet<BoolExp> =
+            self.clauses.intersection(&other.clauses).cloned().collect();
+        let new_unknown = self.has_unknown && other.has_unknown;
+        if new_clauses == self.clauses && new_unknown == self.has_unknown {
+            JoinResult::Unchanged
+        } else {
+            self.clauses = new_clauses;
+            self.has_unknown = new_unknown;
+            JoinResult::Changed
+        }
+    }
+}
 
 // =============================================================================
 // WriteSetState
 
 /// The abstract state for the write-set analysis.
 ///
-/// Tracks alias sets for locals and registers, accumulated writes, and
-/// ownership flows. Also tracks abstract values for constant propagation.
+/// Embeds a [`BaseState`] for shared alias/value tracking and adds
+/// write-set-specific fields for accumulated writes, ownership flows,
+/// and guard context (the conditions that hold at the current program point).
 #[derive(Clone, Debug)]
 pub struct WriteSetState {
-    /// Alias set for each local variable.
-    pub local_aliases: MapDomain<LocalId, AliasSet>,
-    /// Alias set for each register.
-    pub reg_aliases: MapDomain<RegId, AliasSet>,
-    /// Abstract value for each register (for constant propagation).
-    pub reg_values: MapDomain<RegId, Value>,
-    /// Abstract value for each local (for constant propagation).
-    pub local_values: MapDomain<LocalId, Value>,
-    /// Access paths written so far.
-    pub writes: AccessPathTrie<Tracked>,
+    /// Shared alias/value tracking state.
+    pub base: BaseState,
+    /// Access paths written so far, each annotated with its guard.
+    pub writes: AccessPathTrie<Guard>,
     /// Access paths with their types flowing into each ownership category.
     pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+    /// Guard context: conditions that hold on all paths to the current point.
+    pub guard_context: Guard,
 }
 
 impl Default for WriteSetState {
     fn default() -> Self {
         Self {
-            local_aliases: MapDomain::default(),
-            reg_aliases: MapDomain::default(),
-            reg_values: MapDomain::default(),
-            local_values: MapDomain::default(),
+            base: BaseState::default(),
             writes: AccessPathTrie::new(),
             ownership_flows: BTreeMap::new(),
+            guard_context: Guard::top(),
         }
     }
 }
 
 impl PartialEq for WriteSetState {
     fn eq(&self, other: &Self) -> bool {
-        self.local_aliases == other.local_aliases
-            && self.reg_aliases == other.reg_aliases
-            && self.reg_values == other.reg_values
-            && self.local_values == other.local_values
+        self.base == other.base
             && self.writes == other.writes
             && self.ownership_flows == other.ownership_flows
+            && self.guard_context == other.guard_context
     }
 }
 
@@ -111,11 +195,9 @@ impl Eq for WriteSetState {}
 
 impl AbstractDomain for WriteSetState {
     fn join(&mut self, other: &Self) -> JoinResult {
-        let mut changed = self.local_aliases.join(&other.local_aliases);
-        changed = changed.combine(self.reg_aliases.join(&other.reg_aliases));
-        changed = changed.combine(self.reg_values.join(&other.reg_values));
-        changed = changed.combine(self.local_values.join(&other.local_values));
+        let mut changed = self.base.join(&other.base);
         changed = changed.combine(self.writes.join(&other.writes));
+        changed = changed.combine(self.guard_context.join(&other.guard_context));
         // Join ownership flows pointwise.
         for (ownership, other_set) in &other.ownership_flows {
             match self.ownership_flows.get_mut(ownership) {
@@ -139,77 +221,36 @@ impl AbstractDomain for WriteSetState {
 ///
 /// Each parameter `i` gets an alias set `{ Formal(i) }`.
 pub fn initial_state(num_params: usize) -> WriteSetState {
-    let mut state = WriteSetState::default();
-    for i in 0..num_params {
-        state.local_aliases.insert(
-            i,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(i))),
-        );
-        state
-            .local_values
-            .insert(i, Value::Env(AccessPath::new_root(Root::formal(i))));
-    }
-    state
-}
-
-// =============================================================================
-// Resolve helpers
-
-/// Resolve a `Trivial` operand to its alias set.
-///
-/// - `Trivial::Register(r)` → look up `reg_aliases[r.name]`
-/// - `Trivial::Immediate(_)` → empty set (constants don't alias formals)
-fn resolve_trivial(state: &WriteSetState, t: &Trivial) -> AliasSet {
-    match t {
-        Trivial::Register(r) => state.reg_aliases.get(&r.name).cloned().unwrap_or_default(),
-        Trivial::Immediate(_) => AliasSet::default(),
+    WriteSetState {
+        base: initial_base_state(num_params),
+        writes: AccessPathTrie::new(),
+        ownership_flows: BTreeMap::new(),
+        guard_context: Guard::unconditional(),
     }
 }
 
-/// Resolve a `Trivial` operand to its abstract value.
-///
-/// - `Trivial::Immediate(mv)` → `Value::from_move_value(mv)`
-/// - `Trivial::Register(r)` → look up `reg_values[r.name]`, defaulting to Unknown
-fn resolve_value(state: &WriteSetState, t: &Trivial) -> Value {
-    match t {
-        Trivial::Immediate(mv) => Value::from_move_value(mv),
-        Trivial::Register(r) => state
-            .reg_values
-            .get(&r.name)
-            .cloned()
-            .unwrap_or(Value::Unknown),
-    }
-}
-
-/// Check if a type is a mutable reference.
-fn is_mut_ref(ty: &Type) -> bool {
-    matches!(ty, Type::Reference(true, _))
-}
-
-/// Check if a type is by-value (not a reference).
-fn is_by_value(ty: &Type) -> bool {
-    !matches!(ty, Type::Reference(_, _))
-}
-
-/// Record writes for a set of access paths into the trie.
-fn record_writes(writes: &mut AccessPathTrie<Tracked>, aliases: &AliasSet) {
+/// Record writes for a set of access paths into the trie, stamped with the
+/// current guard context.
+fn record_writes(writes: &mut AccessPathTrie<Guard>, aliases: &AliasSet, guard: &Guard) {
     for ap in aliases.iter() {
         let strong = ap.is_statically_known();
-        writes.update_access_path(ap.clone(), Tracked, strong);
+        writes.update_access_path(ap.clone(), guard.clone(), strong);
     }
 }
 
-/// Record writes for aliases extended by an offset.
+/// Record writes for aliases extended by an offset, stamped with the current
+/// guard context.
 fn record_writes_with_offset(
-    writes: &mut AccessPathTrie<Tracked>,
+    writes: &mut AccessPathTrie<Guard>,
     aliases: &AliasSet,
     offset: Offset,
+    guard: &Guard,
 ) {
     for ap in aliases.iter() {
         let mut extended = ap.clone();
         extended.add_offset(offset.clone());
         let strong = extended.is_statically_known();
-        writes.update_access_path(extended, Tracked, strong);
+        writes.update_access_path(extended, guard.clone(), strong);
     }
 }
 
@@ -338,110 +379,44 @@ impl<'a> TransferFunctions for WriteSet<'a> {
 
         match instr {
             // ── StoreLoc { loc, value } ─────────────────────────────────
-            // local_aliases[loc] = resolve(value)
             Instruction::StoreLoc { loc, value } => {
-                let aliases = resolve_trivial(state, value);
-                let val = resolve_value(state, value);
-                state.local_aliases.insert(*loc, aliases);
-                state.local_values.insert(*loc, val);
+                base_store_loc(&mut state.base, *loc, value);
             }
 
             // ── AssignReg { lhs, rhs } ─────────────────────────────────
             Instruction::AssignReg { lhs, rhs } => {
                 match rhs {
-                    // Load from local: reg_aliases[r] = local_aliases[loc]
-                    //
-                    // Move / Borrow: the value (or a reference to it)
-                    // still corresponds to the same formal, so aliases
-                    // propagate.
-                    //
-                    // Copy on a *reference* type: copying a ref yields
-                    // another ref to the same data — aliases propagate.
-                    //
-                    // Copy on a *by-value* type: Move performs a deep
-                    // copy.  The resulting value is independent of the
-                    // original, so we break aliasing (empty set).
-                    RValue::Local {
-                        op: LocalOp::Move | LocalOp::Borrow(_),
-                        arg,
-                    } => {
-                        let aliases = state.local_aliases.get(arg).cloned().unwrap_or_default();
-                        let val = state
-                            .local_values
-                            .get(arg)
-                            .cloned()
-                            .unwrap_or(Value::Unknown);
-                        if let Some(r) = lhs.first() {
-                            state.reg_aliases.insert(r.name, aliases);
-                            state.reg_values.insert(r.name, val);
-                        }
-                    }
-                    RValue::Local {
-                        op: LocalOp::Copy,
-                        arg,
-                    } => {
-                        let val = state
-                            .local_values
-                            .get(arg)
-                            .cloned()
-                            .unwrap_or(Value::Unknown);
-                        if let Some(r) = lhs.first() {
-                            if is_by_value(&r.ty) {
-                                // Deep copy — independent value, no aliasing.
-                                state.reg_aliases.insert(r.name, AliasSet::default());
-                            } else {
-                                // Reference copy — still points to the same data.
-                                let aliases =
-                                    state.local_aliases.get(arg).cloned().unwrap_or_default();
-                                state.reg_aliases.insert(r.name, aliases);
-                            }
-                            state.reg_values.insert(r.name, val);
-                        }
+                    RValue::Local { op, arg } => {
+                        base_assign_local(&mut state.base, lhs, op, *arg);
                     }
 
-                    // Trivial passthrough
                     RValue::Trivial(t) => {
-                        let aliases = resolve_trivial(state, t);
-                        let val = resolve_value(state, t);
-                        if let Some(r) = lhs.first() {
-                            state.reg_aliases.insert(r.name, aliases);
-                            state.reg_values.insert(r.name, val);
-                        }
+                        base_assign_trivial(&mut state.base, lhs, t);
                     }
 
-                    // Constant: fresh, no aliases; track value
                     RValue::Constant(c) => {
-                        let val = Value::from_normalized_constant(c);
-                        if let Some(r) = lhs.first() {
-                            state.reg_aliases.insert(r.name, AliasSet::default());
-                            state.reg_values.insert(r.name, val);
-                        }
+                        base_assign_constant(&mut state.base, lhs, c);
                     }
 
-                    // Data operations
+                    // Data operations (may need write-set-specific handling)
                     RValue::Data { op, args } => {
                         self.handle_data_op(state, lhs, op, args, label, idx);
                     }
 
-                    // Call
+                    // Call (entirely write-set-specific)
                     RValue::Call { target, args } => {
                         self.handle_call(state, lhs, target, args, label, idx);
                     }
 
-                    // Primitive arithmetic/logical: fresh values, no aliases
-                    RValue::Primitive { .. } => {
-                        for r in lhs {
-                            state.reg_aliases.insert(r.name, AliasSet::default());
-                            state.reg_values.insert(r.name, Value::Unknown);
-                        }
+                    RValue::Primitive { op, args } => {
+                        base_assign_primitive(&mut state.base, lhs, op, args);
                     }
                 }
             }
 
             // ── Drop ────────────────────────────────────────────────────
             Instruction::Drop(reg) => {
-                state.reg_aliases.remove(&reg.name);
-                state.reg_values.remove(&reg.name);
+                base_drop(&mut state.base, reg);
             }
 
             // Other instructions (Jump, JumpIf, Return, Abort, Nop,
@@ -453,6 +428,10 @@ impl<'a> TransferFunctions for WriteSet<'a> {
 
 impl<'a> WriteSet<'a> {
     /// Handle `DataOp` instructions.
+    ///
+    /// Delegates alias/value tracking to base transfer functions, then adds
+    /// write-set-specific handling (write recording) for WriteRef and Vec
+    /// mutations.
     fn handle_data_op(
         &self,
         state: &mut WriteSetState,
@@ -463,295 +442,77 @@ impl<'a> WriteSet<'a> {
         idx: usize,
     ) {
         match op {
-            // ── Field borrowing ─────────────────────────────────────
-            // reg_aliases[r] = { ap + .field | ap in resolve(base) }
-            // reg_values[r] = base_record.field (if base is a Record)
+            // ── Base-handled: field borrowing ────────────────────────
             DataOp::MutBorrowField(field_ref) | DataOp::ImmBorrowField(field_ref) => {
-                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
-                    let base_aliases = resolve_trivial(state, base);
-                    let base_value = resolve_value(state, base);
-                    let field_name = field_ref.field.name;
-                    let extended: AliasSet = base_aliases
-                        .iter()
-                        .map(|ap| {
-                            match ap.offsets().last() {
-                                // If path ends with wildcard, keep it as wildcard.
-                                Some(Offset::Wildcard) => ap.clone(),
-                                // If path ends with VectorIndex(Unknown), we don't
-                                // know which element → wildcard for the field.
-                                Some(Offset::VectorIndex(v)) if v.is_unknown() => {
-                                    let mut ext = ap.clone();
-                                    ext.add_offset(Offset::wildcard());
-                                    ext
-                                }
-                                // Otherwise (including VectorIndex with a constant),
-                                // add the specific field offset.
-                                _ => {
-                                    let mut ext = ap.clone();
-                                    ext.add_offset(Offset::field(field_name));
-                                    ext
-                                }
-                            }
-                        })
-                        .collect();
-                    state.reg_aliases.insert(r.name, extended);
-
-                    // Extract field value from Record or propagate Env
-                    let field_value = if let Value::Record(ref map) = base_value {
-                        map.get(&field_name).cloned().unwrap_or(Value::Unknown)
-                    } else if let Value::Env(ref path) = base_value {
-                        let mut field_path = path.clone();
-                        field_path.add_offset(Offset::field(field_name));
-                        Value::Env(field_path)
-                    } else {
-                        Value::Unknown
-                    };
-                    state.reg_values.insert(r.name, field_value);
-                }
+                base_field_borrow(&mut state.base, lhs, field_ref.field.name, args);
             }
 
-            // ── WriteRef: WRITE target ──────────────────────────────
+            // ── Write-set-specific: WriteRef records writes ─────────
             DataOp::WriteRef => {
                 if let Some(target) = args.first() {
-                    let target_aliases = resolve_trivial(state, target);
-                    record_writes(&mut state.writes, &target_aliases);
+                    let target_aliases = resolve_trivial(&state.base, target);
+                    record_writes(&mut state.writes, &target_aliases, &state.guard_context);
                 }
             }
 
-            // ── ReadRef: deep copy, breaks aliasing ──────────────────
-            // In Move, `*ref` produces a deep copy of the referent.
-            // The resulting value is independent — mutations to the
-            // copy are NOT writes to the original.
-            // However, if the reference has a known value (e.g., from BorrowField
-            // of a Record), we should copy that value.
+            // ── Base-handled: ReadRef ───────────────────────────────
             DataOp::ReadRef => {
-                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
-                    let base_value = resolve_value(state, base);
-                    state.reg_aliases.insert(r.name, AliasSet::default());
-                    // Copy the value from the reference (for Record field reads)
-                    state.reg_values.insert(r.name, base_value);
-                }
+                base_read_ref(&mut state.base, lhs, args);
             }
 
-            // ── FreezeRef: pass through aliases ─────────────────────
+            // ── Base-handled: FreezeRef ─────────────────────────────
             DataOp::FreezeRef => {
-                if let (Some(r), Some(base)) = (lhs.first(), args.first()) {
-                    let aliases = resolve_trivial(state, base);
-                    state.reg_aliases.insert(r.name, aliases);
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
+                base_freeze_ref(&mut state.base, lhs, args);
             }
 
-            // ── VecMutBorrow: reg = { ap + [v] | ap in resolve(vec) }
-            DataOp::VecMutBorrow(_) => {
-                if let (Some(r), Some(vec_arg)) = (lhs.first(), args.first()) {
-                    let vec_aliases = resolve_trivial(state, vec_arg);
-                    let index_value = args
-                        .get(1)
-                        .map(|idx| resolve_value(state, idx))
-                        .unwrap_or(Value::Unknown);
-                    let offset = Offset::vector_index(index_value);
-                    let extended: AliasSet = vec_aliases
-                        .iter()
-                        .map(|ap| {
-                            let mut ext = ap.clone();
-                            ext.add_offset(offset.clone());
-                            ext
-                        })
-                        .collect();
-                    state.reg_aliases.insert(r.name, extended);
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
+            // ── Base-handled: VecMutBorrow / VecImmBorrow ───────────
+            DataOp::VecMutBorrow(_) | DataOp::VecImmBorrow(_) => {
+                base_vec_borrow(&mut state.base, lhs, args);
             }
 
-            // ── VecImmBorrow: similar but immutable ─────────────────
-            DataOp::VecImmBorrow(_) => {
-                if let (Some(r), Some(vec_arg)) = (lhs.first(), args.first()) {
-                    let vec_aliases = resolve_trivial(state, vec_arg);
-                    let index_value = args
-                        .get(1)
-                        .map(|idx| resolve_value(state, idx))
-                        .unwrap_or(Value::Unknown);
-                    let offset = Offset::vector_index(index_value);
-                    let extended: AliasSet = vec_aliases
-                        .iter()
-                        .map(|ap| {
-                            let mut ext = ap.clone();
-                            ext.add_offset(offset.clone());
-                            ext
-                        })
-                        .collect();
-                    state.reg_aliases.insert(r.name, extended);
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
-            }
-
-            // ── VecPushBack / VecPopBack / VecSwap: WRITE vec[_] ───
+            // ── Write-set-specific: Vec mutations record writes ─────
             DataOp::VecPushBack(_) | DataOp::VecPopBack(_) | DataOp::VecSwap(_) => {
                 if let Some(vec_arg) = args.first() {
-                    let vec_aliases = resolve_trivial(state, vec_arg);
+                    let vec_aliases = resolve_trivial(&state.base, vec_arg);
                     record_writes_with_offset(
                         &mut state.writes,
                         &vec_aliases,
                         Offset::vector_index_unknown(),
+                        &state.guard_context,
                     );
                 }
             }
 
-            // ── Pack: fresh value with Pack root + Record tracking ──────
+            // ── Base-handled: Pack / PackVariant ────────────────────
             DataOp::Pack(struct_ref) => {
-                if let Some(r) = lhs.first() {
-                    let pack_root = Root::pack(label, idx);
-                    state.reg_aliases.insert(
-                        r.name,
-                        SetDomain::singleton(AccessPath::new_root(pack_root)),
-                    );
-
-                    // Build a Record from the packed arguments
-                    let field_names: Vec<Symbol> =
-                        struct_ref.struct_.fields.0.keys().copied().collect();
-
-                    let mut record = std::collections::BTreeMap::new();
-                    for (i, arg) in args.iter().enumerate() {
-                        if let Some(&field_name) = field_names.get(i) {
-                            let value = resolve_value(state, arg);
-                            // Only insert deterministic values (not Unknown)
-                            if !value.is_unknown() {
-                                record.insert(field_name, value);
-                            }
-                        }
-                    }
-
-                    state.reg_values.insert(r.name, Value::Record(record));
-                }
-                for r in lhs.iter().skip(1) {
-                    state.reg_aliases.insert(r.name, AliasSet::default());
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
+                let field_names: Vec<Symbol> =
+                    struct_ref.struct_.fields.0.keys().copied().collect();
+                base_pack(&mut state.base, lhs, &field_names, args, label, idx);
             }
-
-            // ── PackVariant: fresh value with Pack root + Record tracking ──────
             DataOp::PackVariant(variant_ref) => {
-                if let Some(r) = lhs.first() {
-                    let pack_root = Root::pack(label, idx);
-                    state.reg_aliases.insert(
-                        r.name,
-                        SetDomain::singleton(AccessPath::new_root(pack_root)),
-                    );
-
-                    // Build a Record from the packed arguments
-                    let field_names: Vec<Symbol> =
-                        variant_ref.variant.fields.0.keys().copied().collect();
-
-                    let mut record = std::collections::BTreeMap::new();
-                    for (i, arg) in args.iter().enumerate() {
-                        if let Some(&field_name) = field_names.get(i) {
-                            let value = resolve_value(state, arg);
-                            // Only insert deterministic values (not Unknown)
-                            if !value.is_unknown() {
-                                record.insert(field_name, value);
-                            }
-                        }
-                    }
-
-                    state.reg_values.insert(r.name, Value::Record(record));
-                }
-                for r in lhs.iter().skip(1) {
-                    state.reg_aliases.insert(r.name, AliasSet::default());
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
+                let field_names: Vec<Symbol> =
+                    variant_ref.variant.fields.0.keys().copied().collect();
+                base_pack(&mut state.base, lhs, &field_names, args, label, idx);
             }
 
-            // ── Unpack: destructure struct → alias each field to base.field + extract values
+            // ── Base-handled: Unpack / UnpackVariant ────────────────
             DataOp::Unpack(struct_ref) => {
-                if let Some(base) = args.first() {
-                    let base_aliases = resolve_trivial(state, base);
-                    let base_value = resolve_value(state, base);
-                    let field_names: Vec<Symbol> =
-                        struct_ref.struct_.fields.0.keys().copied().collect();
-                    for (i, r) in lhs.iter().enumerate() {
-                        if let Some(&fname) = field_names.get(i) {
-                            // Alias handling (unchanged)
-                            let extended: AliasSet = base_aliases
-                                .iter()
-                                .map(|ap| {
-                                    let mut ext = ap.clone();
-                                    ext.add_offset(Offset::field(fname));
-                                    ext
-                                })
-                                .collect();
-                            state.reg_aliases.insert(r.name, extended);
-
-                            // Value handling: extract from Record or propagate Env
-                            let field_value = if let Value::Record(ref map) = base_value {
-                                map.get(&fname).cloned().unwrap_or(Value::Unknown)
-                            } else if let Value::Env(ref path) = base_value {
-                                let mut field_path = path.clone();
-                                field_path.add_offset(Offset::field(fname));
-                                Value::Env(field_path)
-                            } else {
-                                Value::Unknown
-                            };
-                            state.reg_values.insert(r.name, field_value);
-                        } else {
-                            state.reg_aliases.insert(r.name, AliasSet::default());
-                            state.reg_values.insert(r.name, Value::Unknown);
-                        }
-                    }
-                } else {
-                    for r in lhs {
-                        state.reg_aliases.insert(r.name, AliasSet::default());
-                        state.reg_values.insert(r.name, Value::Unknown);
-                    }
-                }
+                let field_names: Vec<Symbol> =
+                    struct_ref.struct_.fields.0.keys().copied().collect();
+                base_unpack(&mut state.base, lhs, &field_names, args);
             }
-
-            // ── UnpackVariant*: destructures → extract from Record if possible
             DataOp::UnpackVariant(variant_ref) => {
-                if let Some(base) = args.first() {
-                    let base_value = resolve_value(state, base);
-                    let field_names: Vec<Symbol> =
-                        variant_ref.variant.fields.0.keys().copied().collect();
-                    for (i, r) in lhs.iter().enumerate() {
-                        if let Some(&fname) = field_names.get(i) {
-                            // Extract value from Record or propagate Env
-                            let field_value = if let Value::Record(ref map) = base_value {
-                                map.get(&fname).cloned().unwrap_or(Value::Unknown)
-                            } else if let Value::Env(ref path) = base_value {
-                                let mut field_path = path.clone();
-                                field_path.add_offset(Offset::field(fname));
-                                Value::Env(field_path)
-                            } else {
-                                Value::Unknown
-                            };
-                            state.reg_values.insert(r.name, field_value);
-                        } else {
-                            state.reg_values.insert(r.name, Value::Unknown);
-                        }
-                        state.reg_aliases.insert(r.name, AliasSet::default());
-                    }
-                } else {
-                    for r in lhs {
-                        state.reg_aliases.insert(r.name, AliasSet::default());
-                        state.reg_values.insert(r.name, Value::Unknown);
-                    }
-                }
+                let field_names: Vec<Symbol> =
+                    variant_ref.variant.fields.0.keys().copied().collect();
+                base_unpack_variant(&mut state.base, lhs, &field_names, args);
             }
 
-            // ── UnpackVariant*Ref: conservative (no Record tracking for refs)
+            // ── Base-handled: fresh results ─────────────────────────
             DataOp::UnpackVariantImmRef(_) | DataOp::UnpackVariantMutRef(_) => {
-                for r in lhs {
-                    state.reg_aliases.insert(r.name, AliasSet::default());
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
+                base_fresh_results(&mut state.base, lhs);
             }
-
-            // ── VecPack / VecUnpack / VecLen: fresh values ──────────
             DataOp::VecPack(_) | DataOp::VecUnpack(_) | DataOp::VecLen(_) => {
-                for r in lhs {
-                    state.reg_aliases.insert(r.name, AliasSet::default());
-                    state.reg_values.insert(r.name, Value::Unknown);
-                }
+                base_fresh_results(&mut state.base, lhs);
             }
         }
     }
@@ -796,7 +557,7 @@ impl<'a> WriteSet<'a> {
                 if fn_name == spec.name {
                     matched = true;
                     if let Some(arg) = args.get(spec.arg_index) {
-                        let aliases = resolve_trivial(state, arg);
+                        let aliases = resolve_trivial(&state.base, arg);
 
                         // Extract type information from register
                         let ty = if let Trivial::Register(reg) = arg {
@@ -854,8 +615,13 @@ impl<'a> WriteSet<'a> {
             if let Trivial::Register(r) = arg {
                 let ty: &Type = &r.ty;
                 if is_mut_ref(ty) || (is_by_value(ty) && !void_call) {
-                    let aliases = state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
-                    record_writes(&mut state.writes, &aliases);
+                    let aliases = state
+                        .base
+                        .reg_aliases
+                        .get(&r.name)
+                        .cloned()
+                        .unwrap_or_default();
+                    record_writes(&mut state.writes, &aliases, &state.guard_context);
                 }
             }
         }
@@ -874,9 +640,10 @@ impl<'a> WriteSet<'a> {
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
             state
+                .base
                 .reg_aliases
                 .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
-            state.reg_values.insert(r.name, Value::Unknown);
+            state.base.reg_values.insert(r.name, Value::Unknown);
         }
     }
 
@@ -908,9 +675,13 @@ impl<'a> WriteSet<'a> {
                 for arg in args {
                     if let Trivial::Register(r) = arg {
                         if is_mut_ref(&r.ty) {
-                            let aliases =
-                                state.reg_aliases.get(&r.name).cloned().unwrap_or_default();
-                            record_writes(&mut state.writes, &aliases);
+                            let aliases = state
+                                .base
+                                .reg_aliases
+                                .get(&r.name)
+                                .cloned()
+                                .unwrap_or_default();
+                            record_writes(&mut state.writes, &aliases, &state.guard_context);
                         }
                     }
                 }
@@ -924,11 +695,12 @@ impl<'a> WriteSet<'a> {
                 };
                 if let Some(r) = lhs.first() {
                     let pack_root = Root::pack(label, idx);
-                    state.reg_aliases.insert(
+                    state.base.reg_aliases.insert(
                         r.name,
                         SetDomain::singleton(AccessPath::new_root(pack_root)),
                     );
                     state
+                        .base
                         .reg_values
                         .insert(r.name, Value::FreshUID(loc.clone()));
                 }
@@ -943,24 +715,24 @@ impl<'a> WriteSet<'a> {
             | "id_to_address" | "id_to_bytes" => {
                 let val = args
                     .first()
-                    .map(|a| resolve_value(state, a))
+                    .map(|a| resolve_value(&state.base, a))
                     .unwrap_or(Value::Unknown);
                 let aliases = args
                     .first()
-                    .map(|a| resolve_trivial(state, a))
+                    .map(|a| resolve_trivial(&state.base, a))
                     .unwrap_or_default();
                 if let Some(r) = lhs.first() {
                     if aliases.is_empty() {
                         // No aliases to propagate — use Pack root as fallback.
                         let pack_root = Root::pack(label, idx);
-                        state.reg_aliases.insert(
+                        state.base.reg_aliases.insert(
                             r.name,
                             SetDomain::singleton(AccessPath::new_root(pack_root)),
                         );
                     } else {
-                        state.reg_aliases.insert(r.name, aliases);
+                        state.base.reg_aliases.insert(r.name, aliases);
                     }
-                    state.reg_values.insert(r.name, val);
+                    state.base.reg_values.insert(r.name, val);
                 }
             }
 
@@ -997,7 +769,7 @@ impl<'a> WriteSet<'a> {
         // Resolve the key argument (arg 1) to get a constant value if possible.
         let key_value = args
             .get(1)
-            .map(|k| resolve_value(state, k))
+            .map(|k| resolve_value(&state.base, k))
             .unwrap_or(Value::Unknown);
         let key_is_unknown = key_value.is_unknown();
 
@@ -1016,17 +788,17 @@ impl<'a> WriteSet<'a> {
             //   Write: parent/{_} or parent/{_obj}
             "add" | "remove" | "remove_if_exists" | "internal_add" | "internal_remove" => {
                 if let Some(uid_arg) = args.first() {
-                    let uid_aliases = resolve_trivial(state, uid_arg);
+                    let uid_aliases = resolve_trivial(&state.base, uid_arg);
                     let parent_dynamic: AliasSet = uid_aliases
                         .iter()
                         .map(|ap| ap.to_parent_dynamic_child(child_offset.clone()))
                         .collect();
-                    record_writes(&mut state.writes, &parent_dynamic);
+                    record_writes(&mut state.writes, &parent_dynamic, &state.guard_context);
                     // Alias return values to the dynamic child path
                     // (remove/remove_if_exists return the removed value).
                     if let Some(r) = lhs.first() {
-                        state.reg_aliases.insert(r.name, parent_dynamic);
-                        state.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_aliases.insert(r.name, parent_dynamic);
+                        state.base.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -1040,7 +812,7 @@ impl<'a> WriteSet<'a> {
             //     enables strong updates and precise field tracking)
             "borrow_mut" | "internal_borrow_mut" => {
                 if let Some(uid_arg) = args.first() {
-                    let uid_aliases = resolve_trivial(state, uid_arg);
+                    let uid_aliases = resolve_trivial(&state.base, uid_arg);
                     let parent_dynamic: AliasSet = uid_aliases
                         .iter()
                         .map(|ap| {
@@ -1056,8 +828,8 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.reg_aliases.insert(r.name, parent_dynamic);
-                        state.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_aliases.insert(r.name, parent_dynamic);
+                        state.base.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -1098,7 +870,7 @@ impl<'a> WriteSet<'a> {
             //   mutated in place).
             "destroy_some" => {
                 if let Some(opt_arg) = args.first() {
-                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    let opt_aliases = resolve_trivial(&state.base, opt_arg);
                     let extended: AliasSet = opt_aliases
                         .iter()
                         .map(|ap| {
@@ -1108,8 +880,8 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.reg_aliases.insert(r.name, extended);
-                        state.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_aliases.insert(r.name, extended);
+                        state.base.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -1122,8 +894,13 @@ impl<'a> WriteSet<'a> {
             //   trace back to the original container.
             "extract" | "swap" => {
                 if let Some(opt_arg) = args.first() {
-                    let opt_aliases = resolve_trivial(state, opt_arg);
-                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero.clone());
+                    let opt_aliases = resolve_trivial(&state.base, opt_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero.clone(),
+                        &state.guard_context,
+                    );
                     // Alias the return value to opt[0].
                     let extended: AliasSet = opt_aliases
                         .iter()
@@ -1134,8 +911,8 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.reg_aliases.insert(r.name, extended);
-                        state.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_aliases.insert(r.name, extended);
+                        state.base.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -1145,8 +922,13 @@ impl<'a> WriteSet<'a> {
             //   Write: opt[0].  No return value.
             "fill" => {
                 if let Some(opt_arg) = args.first() {
-                    let opt_aliases = resolve_trivial(state, opt_arg);
-                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero);
+                    let opt_aliases = resolve_trivial(&state.base, opt_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero,
+                        &state.guard_context,
+                    );
                 }
                 true
             }
@@ -1156,12 +938,17 @@ impl<'a> WriteSet<'a> {
             //   itself (the old Option container).
             "swap_or_fill" => {
                 if let Some(opt_arg) = args.first() {
-                    let opt_aliases = resolve_trivial(state, opt_arg);
-                    record_writes_with_offset(&mut state.writes, &opt_aliases, index_zero);
+                    let opt_aliases = resolve_trivial(&state.base, opt_arg);
+                    record_writes_with_offset(
+                        &mut state.writes,
+                        &opt_aliases,
+                        index_zero,
+                        &state.guard_context,
+                    );
                     // Alias return to the option path (the old container).
                     if let Some(r) = lhs.first() {
-                        state.reg_aliases.insert(r.name, opt_aliases);
-                        state.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_aliases.insert(r.name, opt_aliases);
+                        state.base.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -1171,7 +958,7 @@ impl<'a> WriteSet<'a> {
             //   No immediate write; alias result to opt[0].
             "borrow_mut" => {
                 if let Some(opt_arg) = args.first() {
-                    let opt_aliases = resolve_trivial(state, opt_arg);
+                    let opt_aliases = resolve_trivial(&state.base, opt_arg);
                     let extended: AliasSet = opt_aliases
                         .iter()
                         .map(|ap| {
@@ -1181,8 +968,8 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.reg_aliases.insert(r.name, extended);
-                        state.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_aliases.insert(r.name, extended);
+                        state.base.reg_values.insert(r.name, Value::Unknown);
                     }
                 }
                 true
@@ -1224,11 +1011,14 @@ fn apply_summary(
     idx: usize,
 ) {
     // 1. Build actual mappings: alias sets and values for each argument.
-    let arg_aliases: Vec<AliasSet> = args.iter().map(|a| resolve_trivial(state, a)).collect();
-    let arg_values: Vec<Value> = args.iter().map(|a| resolve_value(state, a)).collect();
+    let arg_aliases: Vec<AliasSet> = args
+        .iter()
+        .map(|a| resolve_trivial(&state.base, a))
+        .collect();
+    let arg_values: Vec<Value> = args.iter().map(|a| resolve_value(&state.base, a)).collect();
 
     // 2. Substitute and merge writes.
-    for (path, _tracked) in summary.writes.iter_paths() {
+    for (path, callee_guard) in summary.writes.iter_paths() {
         match path.root() {
             Root::Formal(i) => {
                 let formal_idx = *i;
@@ -1241,14 +1031,34 @@ fn apply_summary(
                     );
                     continue;
                 }
+                // Combine callee guard with caller's guard context:
+                // substitute callee's formal references, then union clauses
+                // with caller's current context.
+                let substituted_guard = callee_guard.substitute(&arg_values);
+                let combined_guard = Guard {
+                    clauses: state
+                        .guard_context
+                        .clauses
+                        .union(&substituted_guard.clauses)
+                        .cloned()
+                        .collect(),
+                    has_unknown: state.guard_context.has_unknown || substituted_guard.has_unknown,
+                    top: false,
+                };
                 let callee_offsets = path.offsets();
                 for caller_alias in arg_aliases[formal_idx].iter() {
                     let mut new_path = caller_alias.clone();
-                    for offset in callee_offsets {
-                        new_path.add_offset(substitute_offset(offset, &arg_values));
+                    // If the caller alias ends with Wildcard, callee offsets
+                    // cannot add precision — skip appending them.
+                    if caller_alias.offsets().last() != Some(&Offset::Wildcard) {
+                        for offset in callee_offsets {
+                            new_path.add_offset(substitute_offset(offset, &arg_values));
+                        }
                     }
                     let strong = new_path.is_statically_known();
-                    state.writes.update_access_path(new_path, Tracked, strong);
+                    state
+                        .writes
+                        .update_access_path(new_path, combined_guard.clone(), strong);
                 }
             }
             Root::Pack { .. } | Root::Local(_) | Root::Return(_) => {
@@ -1262,6 +1072,8 @@ fn apply_summary(
             }
         }
     }
+    #[cfg(debug_assertions)]
+    state.writes.debug_assert_valid();
 
     // 3. Substitute and merge ownership flows.
     for (ownership, set) in &summary.ownership_flows {
@@ -1276,8 +1088,12 @@ fn apply_summary(
                     let caller_set = state.ownership_flows.entry(*ownership).or_default();
                     for caller_alias in arg_aliases[formal_idx].iter() {
                         let mut new_path = caller_alias.clone();
-                        for offset in callee_offsets {
-                            new_path.add_offset(substitute_offset(offset, &arg_values));
+                        // If the caller alias ends with Wildcard, callee offsets
+                        // cannot add precision — skip appending them.
+                        if caller_alias.offsets().last() != Some(&Offset::Wildcard) {
+                            for offset in callee_offsets {
+                                new_path.add_offset(substitute_offset(offset, &arg_values));
+                            }
                         }
                         caller_set.insert((new_path, ty.clone()));
                     }
@@ -1307,30 +1123,31 @@ fn apply_summary(
                     // The Env carries the formal-rooted identity in the caller's
                     // frame. Use it as the alias set.
                     state
+                        .base
                         .reg_aliases
                         .insert(r.name, SetDomain::singleton(path.clone()));
-                    state.reg_values.insert(r.name, substituted);
+                    state.base.reg_values.insert(r.name, substituted);
                 }
                 _ => {
                     // Non-Env return (Record, Constant, FreshUID, Unknown):
                     // assign a fresh Pack root at this call site to maintain
                     // tracking of newly created objects through the caller.
                     let pack_root = Root::pack(label, idx);
-                    state.reg_aliases.insert(
+                    state.base.reg_aliases.insert(
                         r.name,
                         SetDomain::singleton(AccessPath::new_root(pack_root)),
                     );
-                    state.reg_values.insert(r.name, substituted);
+                    state.base.reg_values.insert(r.name, substituted);
                 }
             }
         } else {
             // No return value info — assign a fresh Pack root (conservative).
             let pack_root = Root::pack(label, idx);
-            state.reg_aliases.insert(
+            state.base.reg_aliases.insert(
                 r.name,
                 SetDomain::singleton(AccessPath::new_root(pack_root)),
             );
-            state.reg_values.insert(r.name, Value::Unknown);
+            state.base.reg_values.insert(r.name, Value::Unknown);
         }
     }
 }
@@ -1341,8 +1158,8 @@ fn apply_summary(
 /// The result of analyzing a single function.
 #[derive(Clone, Debug)]
 pub struct FunctionSummary {
-    /// Access paths that the function may write.
-    pub writes: AccessPathTrie<Tracked>,
+    /// Access paths that the function may write, each annotated with its guard.
+    pub writes: AccessPathTrie<Guard>,
     /// Access paths with their types flowing into each ownership function category.
     pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
     /// Per-return-index abstract values. `Env(Formal(i).offsets)` tracks that
@@ -1364,6 +1181,116 @@ impl fmt::Display for FunctionSummary {
         }
         Ok(())
     }
+}
+
+// =============================================================================
+// Guard propagation helpers
+
+/// Extract a `BoolExp` from a `Value`, if it is a known boolean expression.
+///
+/// - `BoolExp(b)` → `Some(b)` (comparison result, assertion condition, etc.)
+/// - `Env(path)` → `Some(Cmp(Eq, Env(path), true))` (boolean parameter/field)
+/// - `Constant(Bool(b))` → `Some(Cmp(Eq, Constant(Bool(b)), true))`
+/// - `Unknown` and non-boolean → `None`
+fn resolve_bool_exp_from_value(val: &Value) -> Option<BoolExp> {
+    match val {
+        Value::BoolExp(b) => Some(b.clone()),
+        Value::Env(_) => {
+            // Boolean parameter or field used as a condition.
+            Some(BoolExp::cmp(
+                crate::value::CmpOp::Eq,
+                val.clone(),
+                Value::Constant(crate::value::Constant::Bool(true)),
+            ))
+        }
+        Value::Constant(crate::value::Constant::Bool(_)) => Some(BoolExp::cmp(
+            crate::value::CmpOp::Eq,
+            val.clone(),
+            Value::Constant(crate::value::Constant::Bool(true)),
+        )),
+        _ => None,
+    }
+}
+
+/// Propagate post-state to successors with guard context adjustments.
+///
+/// At `JumpIf`, the then-successor receives the condition as an additional
+/// clause, and the else-successor receives the negation. If the condition
+/// is unknown, both successors get `has_unknown: true`.
+///
+/// Returns a list of successors whose pre-state changed (needs re-analysis).
+fn propagate_to_successors(
+    block: &move_stackless_bytecode_2::ast::BasicBlock,
+    post: &WriteSetState,
+    fallthrough: Option<Label>,
+    state_map: &mut StateMap<WriteSetState>,
+    base: &BaseState,
+) -> Vec<Label> {
+    use crate::dataflow::analysis::block_successors;
+
+    let mut changed_succs = Vec::new();
+
+    match block.instructions.last() {
+        Some(Instruction::JumpIf {
+            condition,
+            then_label,
+            else_label,
+        }) => {
+            let cond_value = resolve_value(base, condition);
+            let bool_exp = resolve_bool_exp_from_value(&cond_value);
+
+            // Propagate to then-branch
+            {
+                let mut then_state = post.clone();
+                match &bool_exp {
+                    Some(b) => {
+                        then_state.guard_context.clauses.insert(b.clone());
+                    }
+                    None => {
+                        then_state.guard_context.has_unknown = true;
+                    }
+                }
+                if let Some(succ_state) = state_map.get_mut(then_label) {
+                    if succ_state.pre.join(&then_state) == JoinResult::Changed {
+                        changed_succs.push(*then_label);
+                    }
+                }
+            }
+
+            // Propagate to else-branch
+            {
+                let mut else_state = post.clone();
+                match &bool_exp {
+                    Some(b) => {
+                        else_state
+                            .guard_context
+                            .clauses
+                            .insert(BoolExp::not(b.clone()));
+                    }
+                    None => {
+                        else_state.guard_context.has_unknown = true;
+                    }
+                }
+                if let Some(succ_state) = state_map.get_mut(else_label) {
+                    if succ_state.pre.join(&else_state) == JoinResult::Changed {
+                        changed_succs.push(*else_label);
+                    }
+                }
+            }
+        }
+        _ => {
+            // Non-JumpIf terminators: propagate post unchanged to all successors
+            for succ in block_successors(block, fallthrough) {
+                if let Some(succ_state) = state_map.get_mut(&succ) {
+                    if succ_state.pre.join(post) == JoinResult::Changed {
+                        changed_succs.push(succ);
+                    }
+                }
+            }
+        }
+    }
+
+    changed_succs
 }
 
 // =============================================================================
@@ -1392,7 +1319,7 @@ pub fn analyze(
 
     // We need to manually drive the fixpoint because the transfer function
     // needs the current label (for CallReturn roots).
-    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use crate::dataflow::analysis::{BlockState, compute_fallthrough_map};
     use std::collections::VecDeque;
 
     let fallthrough = compute_fallthrough_map(func);
@@ -1432,11 +1359,16 @@ pub fn analyze(
         }
         let post = state;
 
-        for succ in block_successors(block, fallthrough.get(&label).copied()) {
-            if let Some(succ_state) = state_map.get_mut(&succ) {
-                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
-                    work_list.push_back(succ);
-                }
+        let changed_succs = propagate_to_successors(
+            block,
+            &post,
+            fallthrough.get(&label).copied(),
+            &mut state_map,
+            &post.base,
+        );
+        for succ in changed_succs {
+            if !work_list.contains(&succ) {
+                work_list.push_back(succ);
             }
         }
         state_map.get_mut(&label).unwrap().post = post;
@@ -1468,7 +1400,10 @@ pub fn analyze(
     for (_label, block) in &func.basic_blocks {
         if let Some(Instruction::Return(trivials)) = block.instructions.last() {
             let post = &state_map[_label].post;
-            let values: Vec<Value> = trivials.iter().map(|t| resolve_value(post, t)).collect();
+            let values: Vec<Value> = trivials
+                .iter()
+                .map(|t| resolve_value(&post.base, t))
+                .collect();
             match &mut return_values {
                 None => {
                     return_values = Some(values);
@@ -1505,7 +1440,7 @@ fn analyze_with_scc(
     let transfer = WriteSet::with_summaries_and_scc(module_id, func_name, summaries, current_scc);
     let init = initial_state(num_params);
 
-    use crate::dataflow::analysis::{BlockState, block_successors, compute_fallthrough_map};
+    use crate::dataflow::analysis::{BlockState, compute_fallthrough_map};
     use std::collections::VecDeque;
 
     let fallthrough = compute_fallthrough_map(func);
@@ -1545,11 +1480,16 @@ fn analyze_with_scc(
         }
         let post = state;
 
-        for succ in block_successors(block, fallthrough.get(&label).copied()) {
-            if let Some(succ_state) = state_map.get_mut(&succ) {
-                if succ_state.pre.join(&post) == JoinResult::Changed && !work_list.contains(&succ) {
-                    work_list.push_back(succ);
-                }
+        let changed_succs = propagate_to_successors(
+            block,
+            &post,
+            fallthrough.get(&label).copied(),
+            &mut state_map,
+            &post.base,
+        );
+        for succ in changed_succs {
+            if !work_list.contains(&succ) {
+                work_list.push_back(succ);
             }
         }
         state_map.get_mut(&label).unwrap().post = post;
@@ -1576,7 +1516,10 @@ fn analyze_with_scc(
     for (_label, block) in &func.basic_blocks {
         if let Some(Instruction::Return(trivials)) = block.instructions.last() {
             let post = &state_map[_label].post;
-            let values: Vec<Value> = trivials.iter().map(|t| resolve_value(post, t)).collect();
+            let values: Vec<Value> = trivials
+                .iter()
+                .map(|t| resolve_value(&post.base, t))
+                .collect();
             match &mut return_values {
                 None => {
                     return_values = Some(values);
@@ -1653,9 +1596,17 @@ pub fn analyze_interprocedural(
 
     let mut summaries: BTreeMap<FunctionId, FunctionSummary> = native_summaries;
 
+    // Preserve hand-crafted native models: if a function already has a
+    // native summary (e.g. the public tx_context wrappers), skip it
+    // during interprocedural analysis so the body doesn't overwrite it.
+    let native_keys: BTreeSet<FunctionId> = summaries.keys().cloned().collect();
+
     for item in call_graph.topological_order() {
         match item {
             TopologicalItem::Single(func_id) => {
+                if native_keys.contains(&func_id) {
+                    continue;
+                }
                 if let Some(&(func, num_params, ref module_id, func_name)) =
                     func_lookup.get(&func_id)
                 {
@@ -1676,6 +1627,9 @@ pub fn analyze_interprocedural(
                 let scc_set: std::collections::BTreeSet<FunctionId> =
                     scc.functions.iter().cloned().collect();
                 for func_id in &scc.functions {
+                    if native_keys.contains(func_id) {
+                        continue;
+                    }
                     if let Some(&(func, num_params, ref module_id, func_name)) =
                         func_lookup.get(func_id)
                     {
@@ -1820,8 +1774,8 @@ mod tests {
     #[test]
     fn test_initial_state() {
         let state = initial_state(3);
-        assert_eq!(state.local_aliases.len(), 3);
-        let a0 = state.local_aliases.get(&0).unwrap();
+        assert_eq!(state.base.local_aliases.len(), 3);
+        let a0 = state.base.local_aliases.get(&0).unwrap();
         assert!(a0.contains(&AccessPath::new_root(Root::formal(0))));
     }
 
@@ -3108,7 +3062,7 @@ mod tests {
 
     /// Helper: create a FunctionSummary for testing apply_summary.
     fn make_summary(
-        writes: AccessPathTrie<Tracked>,
+        writes: AccessPathTrie<Guard>,
         ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
         return_values: Vec<Value>,
     ) -> FunctionSummary {
@@ -3131,11 +3085,12 @@ mod tests {
 
         let mut state = initial_state(2);
         // Load arg from local 1 (Formal(1))
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
@@ -3144,7 +3099,7 @@ mod tests {
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
         // Return register should alias Formal(1)
-        let aliases = state.reg_aliases.get(&20).unwrap();
+        let aliases = state.base.reg_aliases.get(&20).unwrap();
         assert!(aliases.contains(&AccessPath::new_root(Root::formal(1))));
     }
 
@@ -3161,11 +3116,12 @@ mod tests {
 
         let mut state = initial_state(2);
         // Arg aliases Formal(1)
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
@@ -3175,27 +3131,28 @@ mod tests {
 
         // Return register should alias Formal(1).value
         let expected = AccessPath::new(Root::formal(1), vec![Offset::field(sym("value"))]);
-        let aliases = state.reg_aliases.get(&20).unwrap();
+        let aliases = state.base.reg_aliases.get(&20).unwrap();
         assert!(aliases.contains(&expected));
     }
 
     #[test]
     fn test_apply_summary_mutation_through_mut_ref() {
         // Callee: fun mutate(obj: &mut Obj) { obj.field = 1; }
-        // writes: {Formal(0).field: Tracked}
+        // writes: {Formal(0).field: Guard::unconditional()}
         let mut writes = AccessPathTrie::new();
         let write_path = AccessPath::new(Root::formal(0), vec![Offset::field(sym("field"))]);
-        writes.update_access_path(write_path, Tracked, true);
+        writes.update_access_path(write_path, Guard::unconditional(), true);
 
         let summary = make_summary(writes, BTreeMap::new(), vec![]);
 
         let mut state = initial_state(2);
         // Arg aliases Formal(1)
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
@@ -3225,11 +3182,12 @@ mod tests {
         let summary = make_summary(AccessPathTrie::new(), ownership_flows, vec![]);
 
         let mut state = initial_state(2);
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
@@ -3287,12 +3245,12 @@ mod tests {
         apply_summary(&mut state, &summary, &args, &lhs, 5, 3);
 
         // Return register should get a Pack root (not Env)
-        let aliases = state.reg_aliases.get(&20).unwrap();
+        let aliases = state.base.reg_aliases.get(&20).unwrap();
         let pack_root = Root::pack(5, 3);
         assert!(aliases.contains(&AccessPath::new_root(pack_root)));
 
         // Value should be the Record
-        let val = state.reg_values.get(&20).unwrap();
+        let val = state.base.reg_values.get(&20).unwrap();
         assert!(matches!(val, Value::Record(_)));
     }
 
@@ -3310,18 +3268,20 @@ mod tests {
         );
 
         let mut state = initial_state(2);
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
         );
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             11,
             SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Env(AccessPath::new_root(Root::formal(0))));
         state
+            .base
             .reg_values
             .insert(11, Value::Env(AccessPath::new_root(Root::formal(1))));
 
@@ -3330,11 +3290,11 @@ mod tests {
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
         // Return register 0 should alias Formal(0)
-        let aliases0 = state.reg_aliases.get(&20).unwrap();
+        let aliases0 = state.base.reg_aliases.get(&20).unwrap();
         assert!(aliases0.contains(&AccessPath::new_root(Root::formal(0))));
 
         // Return register 1 should alias Formal(1)
-        let aliases1 = state.reg_aliases.get(&21).unwrap();
+        let aliases1 = state.base.reg_aliases.get(&21).unwrap();
         assert!(aliases1.contains(&AccessPath::new_root(Root::formal(1))));
     }
 
@@ -3349,8 +3309,9 @@ mod tests {
         );
 
         let mut state = initial_state(1);
-        state.reg_aliases.insert(10, AliasSet::default());
+        state.base.reg_aliases.insert(10, AliasSet::default());
         state
+            .base
             .reg_values
             .insert(10, Value::Constant(crate::value::Constant::Num(99)));
 
@@ -3359,7 +3320,7 @@ mod tests {
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
         // Return value should be the constant
-        let val = state.reg_values.get(&20).unwrap();
+        let val = state.base.reg_values.get(&20).unwrap();
         assert_eq!(*val, Value::Constant(crate::value::Constant::Num(99)));
     }
 
@@ -3378,11 +3339,12 @@ mod tests {
         );
 
         let mut state = initial_state(1);
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Constant(crate::value::Constant::Num(42)));
 
@@ -3391,7 +3353,7 @@ mod tests {
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
         // Return value should be Record({uid: Constant(42)})
-        let val = state.reg_values.get(&20).unwrap();
+        let val = state.base.reg_values.get(&20).unwrap();
         if let Value::Record(map) = val {
             assert_eq!(
                 map.get(&sym("uid")),
@@ -3429,22 +3391,24 @@ mod tests {
                 Root::formal(1),
             )))],
         );
-        writes.update_access_path(write_path, Tracked, true);
+        writes.update_access_path(write_path, Guard::unconditional(), true);
 
         let summary = make_summary(writes, BTreeMap::new(), vec![]);
 
         let mut state = initial_state(2);
         // Arg 0 aliases Formal(0)
-        state.reg_aliases.insert(
+        state.base.reg_aliases.insert(
             10,
             SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
         );
         state
+            .base
             .reg_values
             .insert(10, Value::Env(AccessPath::new_root(Root::formal(0))));
         // Arg 1 is a constant key
-        state.reg_aliases.insert(11, AliasSet::default());
+        state.base.reg_aliases.insert(11, AliasSet::default());
         state
+            .base
             .reg_values
             .insert(11, Value::Constant(crate::value::Constant::Num(7)));
 

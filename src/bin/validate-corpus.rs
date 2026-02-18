@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
     call_graph::CallGraph,
     corpus::{Corpus, PackageDir, load_modules},
-    dataflow::analyses::{liveness, reaching_defs, write_set},
+    dataflow::analyses::{liveness, reaching_defs, taint, write_set},
     dependency, entrypoints, native_models, object_metadata,
 };
 
@@ -56,6 +56,10 @@ struct Cli {
     /// Use intraprocedural write-set analysis (default is interprocedural)
     #[arg(long)]
     intraprocedural: bool,
+
+    /// Disable taint analysis (runs by default alongside dataflow)
+    #[arg(long)]
+    no_taint: bool,
 }
 
 // ── Call-graph serde types ──────────────────────────────────────────────────
@@ -262,9 +266,15 @@ struct DataflowStats {
     functions: usize,
     functions_with_body: usize,
     total_blocks: usize,
+    taint_reports: usize,
+    taint_functions_with_reports: usize,
 }
 
-fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<DataflowStats> {
+fn run_dataflow(
+    modules: &[CompiledModule],
+    interprocedural: bool,
+    run_taint: bool,
+) -> Result<DataflowStats> {
     // Build a map of (module_name, func_name) → num_params from compiled modules.
     // Include framework modules so we have param counts for all functions in the model.
     let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -301,6 +311,8 @@ fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<Dat
         functions: 0,
         functions_with_body: 0,
         total_blocks: 0,
+        taint_reports: 0,
+        taint_functions_with_reports: 0,
     };
 
     // Run liveness and reaching defs per-function, and gather stats.
@@ -324,13 +336,19 @@ fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<Dat
         }
     }
 
+    // Build call graph (needed for interprocedural write-set and/or taint).
+    let call_graph = if interprocedural || run_taint {
+        Some(CallGraph::from_model(&model))
+    } else {
+        None
+    };
+
     // Write-set analysis: interprocedural or per-function.
     if interprocedural {
-        let call_graph = CallGraph::from_model(&model);
         let native_summaries = native_models::build_native_summaries();
         let _summaries = write_set::analyze_interprocedural(
             &stackless,
-            &call_graph,
+            call_graph.as_ref().unwrap(),
             &param_counts,
             native_summaries,
         );
@@ -353,6 +371,27 @@ fn run_dataflow(modules: &[CompiledModule], interprocedural: bool) -> Result<Dat
                     let _write_set_result =
                         write_set::analyze(func, num_params, module_id, *func_name, None);
                 }
+            }
+        }
+    }
+
+    // Taint analysis (interprocedural, shares model/stackless/call_graph).
+    if run_taint {
+        let entrypoint_map = entrypoints::analyze(modules)?;
+        let entry_functions: std::collections::HashSet<_> = entrypoint_map
+            .values()
+            .flat_map(|set| set.iter().copied())
+            .collect();
+        let taint_summaries = taint::analyze_taint_interprocedural(
+            &stackless,
+            call_graph.as_ref().unwrap(),
+            &param_counts,
+            &entry_functions,
+        );
+        for summary in taint_summaries.values() {
+            if !summary.reports.is_empty() {
+                stats.taint_functions_with_reports += 1;
+                stats.taint_reports += summary.reports.len();
             }
         }
     }
@@ -415,6 +454,8 @@ fn main() -> Result<()> {
     let df_functions = AtomicUsize::new(0);
     let df_functions_with_body = AtomicUsize::new(0);
     let df_blocks = AtomicUsize::new(0);
+    let df_taint_reports = AtomicUsize::new(0);
+    let df_taint_funcs_with_reports = AtomicUsize::new(0);
 
     // Entrypoints counters.
     let ep_pass = AtomicUsize::new(0);
@@ -437,6 +478,7 @@ fn main() -> Result<()> {
     let generate = cli.generate;
     let output_dir = cli.output_dir.as_deref();
     let interprocedural = !cli.intraprocedural;
+    let run_taint = !cli.no_taint;
 
     packages.par_iter().for_each(|pkg| {
         let bytecode_dir = pkg.path.join("bytecode_modules");
@@ -534,15 +576,18 @@ fn main() -> Result<()> {
             }
         }
 
-        // Dataflow analysis.
+        // Dataflow analysis (includes taint when enabled).
         if run_dataflow_analysis {
-            match run_dataflow(&modules, interprocedural) {
+            match run_dataflow(&modules, interprocedural, run_taint) {
                 Ok(stats) => {
                     df_pass.fetch_add(1, Ordering::Relaxed);
                     df_modules.fetch_add(stats.modules, Ordering::Relaxed);
                     df_functions.fetch_add(stats.functions, Ordering::Relaxed);
                     df_functions_with_body.fetch_add(stats.functions_with_body, Ordering::Relaxed);
                     df_blocks.fetch_add(stats.total_blocks, Ordering::Relaxed);
+                    df_taint_reports.fetch_add(stats.taint_reports, Ordering::Relaxed);
+                    df_taint_funcs_with_reports
+                        .fetch_add(stats.taint_functions_with_reports, Ordering::Relaxed);
                 }
                 Err(e) => {
                     df_error.fetch_add(1, Ordering::Relaxed);
@@ -642,6 +687,11 @@ fn main() -> Result<()> {
         eprintln!(
             "[dataflow] analyzed: {mods} modules, {funcs} functions ({funcs_body} with bodies), {blocks} basic blocks"
         );
+        if run_taint {
+            let t_reports = df_taint_reports.load(Ordering::Relaxed);
+            let t_funcs = df_taint_funcs_with_reports.load(Ordering::Relaxed);
+            eprintln!("[taint] {t_reports} reports across {t_funcs} functions");
+        }
         if errors > 0 {
             has_failures = true;
         }

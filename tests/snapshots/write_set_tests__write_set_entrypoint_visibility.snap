@@ -1,0 +1,11 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+visibility::increment(p0: &mut Widget)
+  writes:
+    p0
+
+visibility::reset(p0: &mut Widget)
+  writes:
+    p0.score

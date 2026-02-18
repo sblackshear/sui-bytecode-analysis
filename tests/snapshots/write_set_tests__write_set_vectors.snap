@@ -4,22 +4,22 @@ expression: output
 ---
 vectors::mutate_element_field(p0: &mut vector<Point>, p1: u64)
   writes:
-    p0[Env(p1)].x
+    p0[p1].x
 
 vectors::mutate_field_via_ref(p0: &mut vector<Container>, p1: u64)
   writes:
-    p0[Env(p1)].data.x
-    p0[Env(p1)].data.y
+    p0[p1].data.x
+    p0[p1].data.y
 
 vectors::mutate_multiple_fields(p0: &mut vector<Container>, p1: u64)
   writes:
-    p0[Env(p1)].count
-    p0[Env(p1)].data.x
-    p0[Env(p1)].data.y
+    p0[p1].count
+    p0[p1].data.x
+    p0[p1].data.y
 
 vectors::mutate_nested_field(p0: &mut vector<Container>, p1: u64)
   writes:
-    p0[Env(p1)].data.x
+    p0[p1].data.x
 
 vectors::pop(p0: &mut vector<u64>)
   writes:
@@ -33,7 +33,7 @@ vectors::read_element(p0: &vector<u64>, p1: u64)
 
 vectors::set_element(p0: &mut vector<u64>, p1: u64, p2: u64)
   writes:
-    p0[Env(p1)]
+    p0[p1]
 
 vectors::swap_elems(p0: &mut vector<u64>, p1: u64, p2: u64)
   writes:

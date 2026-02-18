@@ -3,12 +3,11 @@
 
 //! Entrypoint analysis for Move packages.
 //!
-//! Determines which functions are reachable from a package's external API surface:
-//! - `public` or `entry` functions are always entrypoints
-//! - `public(package)` / `friend` functions are entrypoints iff called by an entrypoint
-//! - `private` functions are never entrypoints
+//! Determines which functions form a package's external API surface:
+//! - `public` or `entry` functions are entrypoints
+//! - `public(package)` / `friend` and `private` functions are never entrypoints
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use move_binary_format::{CompiledModule, file_format::Visibility};
@@ -48,42 +47,20 @@ pub fn extract_visibility(modules: &[CompiledModule]) -> VisibilityMap {
     map
 }
 
-/// Compute the set of entrypoint functions given visibility info and a call graph.
+/// Compute the set of entrypoint functions given visibility info.
 ///
-/// Seeds with all `Public` or `is_entry` functions, then propagates through
-/// `Friend` callees via BFS. Private functions are never promoted.
+/// Only `Public` and `is_entry` functions are entrypoints.
+/// `public(package)` / `friend` functions are package-internal and cannot be
+/// called from outside the package, so they are never entrypoints.
 pub fn compute_entrypoints(
     visibility: &VisibilityMap,
-    call_graph: &CallGraph,
+    _call_graph: &CallGraph,
 ) -> BTreeSet<FunctionId> {
-    let mut entrypoints = BTreeSet::new();
-    let mut worklist = VecDeque::new();
-
-    // Seed: public and entry functions
-    for (func_id, (vis, is_entry)) in visibility {
-        if matches!(vis, Visibility::Public) || *is_entry {
-            if entrypoints.insert(*func_id) {
-                worklist.push_back(*func_id);
-            }
-        }
-    }
-
-    // BFS: propagate through friend callees
-    while let Some(func_id) = worklist.pop_front() {
-        if let Some(callees) = call_graph.callees(&func_id) {
-            for callee in callees {
-                if entrypoints.contains(&callee) {
-                    continue;
-                }
-                if let Some((Visibility::Friend, _)) = visibility.get(&callee) {
-                    entrypoints.insert(callee);
-                    worklist.push_back(callee);
-                }
-            }
-        }
-    }
-
-    entrypoints
+    visibility
+        .iter()
+        .filter(|(_, (vis, is_entry))| matches!(vis, Visibility::Public) || *is_entry)
+        .map(|(func_id, _)| *func_id)
+        .collect()
 }
 
 /// Run the full entrypoints analysis on a set of compiled modules.
@@ -149,7 +126,7 @@ mod tests {
 
     #[test]
     fn test_friend_called_by_public() {
-        // public g -> friend f
+        // public g -> friend f: only g is an entrypoint
         let g = make_test_func_id("M2", "g");
         let f = make_test_func_id("M1", "f");
         let graph = from_test_data(&[g, f], &[(g, f)]);
@@ -159,7 +136,7 @@ mod tests {
         ]);
         let eps = compute_entrypoints(&vis, &graph);
         assert!(eps.contains(&g));
-        assert!(eps.contains(&f));
+        assert!(!eps.contains(&f));
     }
 
     #[test]
@@ -174,7 +151,7 @@ mod tests {
 
     #[test]
     fn test_multi_hop_chain() {
-        // h(public) -> g(friend) -> f(friend)
+        // h(public) -> g(friend) -> f(friend): only h is an entrypoint
         let h = make_test_func_id("M3", "h");
         let g = make_test_func_id("M2", "g");
         let f = make_test_func_id("M1", "f");
@@ -186,8 +163,8 @@ mod tests {
         ]);
         let eps = compute_entrypoints(&vis, &graph);
         assert!(eps.contains(&h));
-        assert!(eps.contains(&g));
-        assert!(eps.contains(&f));
+        assert!(!eps.contains(&g));
+        assert!(!eps.contains(&f));
     }
 
     #[test]
@@ -212,6 +189,7 @@ mod tests {
         // friend_b  friend_c
         //    \     /
         //   friend_d
+        // Only pub_a is an entrypoint; friend functions are package-internal.
         let a = make_test_func_id("M1", "a");
         let b = make_test_func_id("M2", "b");
         let c = make_test_func_id("M3", "c");
@@ -225,8 +203,8 @@ mod tests {
         ]);
         let eps = compute_entrypoints(&vis, &graph);
         assert!(eps.contains(&a));
-        assert!(eps.contains(&b));
-        assert!(eps.contains(&c));
-        assert!(eps.contains(&d));
+        assert!(!eps.contains(&b));
+        assert!(!eps.contains(&c));
+        assert!(!eps.contains(&d));
     }
 }

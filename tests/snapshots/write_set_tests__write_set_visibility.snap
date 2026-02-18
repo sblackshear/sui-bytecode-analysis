@@ -1,0 +1,19 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+visibility::bump_score(p0: &mut Widget)
+  writes:
+    p0.score
+
+visibility::increment(p0: &mut Widget)
+  writes:
+    p0
+
+visibility::internal_set(p0: &mut Widget, p1: u64)
+  writes:
+    p0.score
+
+visibility::reset(p0: &mut Widget)
+  writes:
+    p0.score
