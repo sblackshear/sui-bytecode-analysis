@@ -5,46 +5,95 @@ expression: output
 dynamic_fields::df_add(p0: &mut Registry, p1: u64, p2: u64)
   writes:
     p0.{p1}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 dynamic_fields::df_mutate(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0)/{Env(Formal(1))} — sources: [DynamicFieldRead]
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::df_remove(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::df_remove_if_exists(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::df_write_inner_field(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}.f
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0)/{Env(Formal(1))} — sources: [DynamicFieldRead]
+    Formal(0)/{Env(Formal(1))}.f — sources: [DynamicFieldRead]
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::dof_add(p0: &mut Registry, p1: u64, p2: Child)
   writes:
     p0.{p1}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 dynamic_fields::dof_mutate(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}.v
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::dof_remove(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::dof_write_field_via_ref(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}.data.x
     p0.{p1}.data.y
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::dof_write_multiple_fields(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}.count
     p0.{p1}.data.x
     p0.{p1}.data.y
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 dynamic_fields::dof_write_nested_field(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}.data.x
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0).id: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}

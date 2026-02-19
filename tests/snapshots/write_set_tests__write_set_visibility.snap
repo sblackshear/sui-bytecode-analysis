@@ -5,15 +5,27 @@ expression: output
 visibility::bump_score(p0: &mut Widget)
   writes:
     p0.score
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).score — env: {Formal(0): Tracked}
 
 visibility::increment(p0: &mut Widget)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 visibility::internal_set(p0: &mut Widget, p1: u64)
   writes:
     p0.score
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).score — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 visibility::reset(p0: &mut Widget)
   writes:
     p0.score
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).score — env: {Formal(0): Tracked}

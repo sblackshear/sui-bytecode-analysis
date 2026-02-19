@@ -3,17 +3,33 @@ source: tests/write_set_tests.rs
 expression: output
 ---
 calls::call_by_value(p0: Counter)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 calls::call_with_imm_ref(p0: &Counter)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 calls::call_with_mut_ref(p0: &mut Counter)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 calls::consume(p0: Counter)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 calls::helper_mut(p0: &mut Counter)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
 
 calls::helper_read(p0: &Counter)
+  returns:
+    [0]: Env(Formal(0).value) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}

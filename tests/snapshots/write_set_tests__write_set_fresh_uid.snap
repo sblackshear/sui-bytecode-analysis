@@ -1,29 +1,41 @@
 ---
 source: tests/write_set_tests.rs
-assertion_line: 125
 expression: output
 ---
 fresh_uid::pack_then_df(p0: &mut tx_context::TxContext)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 fresh_uid::two_distinct_uids(p0: &mut tx_context::TxContext)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 fresh_uid::uid_direct_df(p0: &mut tx_context::TxContext)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 fresh_uid::uid_local_then_df(p0: &mut tx_context::TxContext)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 fresh_uid::uid_to_address_as_key(p0: &mut object::UID, p1: &mut tx_context::TxContext)
   writes:
     p0.{@UID}
     p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 fresh_uid::uid_to_inner_then_df(p0: &mut tx_context::TxContext)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}

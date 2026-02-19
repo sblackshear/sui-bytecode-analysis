@@ -17,7 +17,7 @@ use move_binary_format::CompiledModule;
 use move_stackless_bytecode_2::ast;
 use move_symbol_pool::Symbol;
 use sui_bytecode_analysis::call_graph::{CallGraph, FunctionId};
-use sui_bytecode_analysis::dataflow::analyses::write_set;
+use sui_bytecode_analysis::dataflow::analyses::{taint, write_set};
 use sui_bytecode_analysis::{dependency, display, entrypoints};
 use sui_move_build::BuildConfig;
 
@@ -86,6 +86,11 @@ fn format_module(
                         compiled_module,
                     );
                     out.push_str(&text);
+
+                    let taint_summary =
+                        taint::analyze(func, num_params, module_id, *fname, false, None);
+                    out.push_str(&format!("{}", taint_summary));
+
                     out.push('\n');
                 }
             }
@@ -165,6 +170,8 @@ fn format_module_interprocedural(
                     };
                     let func_id = (module_id, *fname);
                     if let Some(summary) = summaries.get(&func_id) {
+                        let (_, num_params) =
+                            display::resolve_params(compiled_module, fname.as_str(), module_name);
                         let text = display::format_summary_pretty(
                             summary,
                             module_name,
@@ -172,6 +179,11 @@ fn format_module_interprocedural(
                             compiled_module,
                         );
                         out.push_str(&text);
+
+                        let taint_summary =
+                            taint::analyze(func, num_params, module_id, *fname, false, None);
+                        out.push_str(&format!("{}", taint_summary));
+
                         out.push('\n');
                     }
                 }
@@ -272,6 +284,11 @@ fn format_module_entrypoints_only(
                         compiled_module,
                     );
                     out.push_str(&text);
+
+                    let taint_summary =
+                        taint::analyze(func, num_params, module_id, *fname, true, None);
+                    out.push_str(&format!("{}", taint_summary));
+
                     out.push('\n');
                 }
             }

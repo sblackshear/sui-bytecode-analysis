@@ -5,61 +5,117 @@ expression: output_guards
 interproc_guards::admin_set(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p0.value when (p1 == p2.sender)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 interproc_guards::call_assert_admin(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p0.value when (p1 == p2.sender)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 interproc_guards::call_guarded(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::call_resolved_guard(p0: &mut Counter)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interproc_guards::call_threshold(p0: &mut Counter, p1: u64)
   writes:
     p0.label when (p0.value < p1)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::caller_and_callee_guard(p0: &mut Counter, p1: bool, p2: bool)
   writes:
     p0.value when (p1 && p2)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 interproc_guards::caller_guard_unconditional_callee(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::chained_guarded(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::freeze_ref_epoch_guard(p0: &mut Counter, p1: &mut tx_context::TxContext, p2: u64)
   writes:
     p0.value when (p1.epoch < p2)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 interproc_guards::guarded_set(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::inner_guarded(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::middle_guarded(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::opaque_bool
+  returns:
+    [0]: true
 
 interproc_guards::resolved_guarded_set(p0: &mut Counter)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
 
 interproc_guards::threshold_set(p0: &mut Counter, p1: u64)
   writes:
     p0.label when (p0.value < p1)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).label — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_guards::unconditional_set(p0: &mut Counter)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}

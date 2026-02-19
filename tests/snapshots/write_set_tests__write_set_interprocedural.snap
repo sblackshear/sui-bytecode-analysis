@@ -5,57 +5,114 @@ expression: output
 interprocedural::call_chained(p0: &mut Obj)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interprocedural::call_set_value(p0: &mut Obj)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interprocedural::delegate_transfer(p0: Obj, p1: address)
   Owned:
     Obj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interprocedural::double(p0: u64)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interprocedural::identity(p0: Obj)
+  returns:
+    [0]: Env(Formal(0)) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interprocedural::quadruple(p0: u64)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interprocedural::send_obj(p0: Obj, p1: address)
   Owned:
     Obj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
 
 interprocedural::sender_guard_assert(p0: &mut Obj, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p0.value when (p1 == p2.sender)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 interprocedural::sender_guard_early_return(p0: &mut Obj, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p0.value when (p1 == p2.sender)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 interprocedural::set_quadruple(p0: &mut Obj, p1: u64)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interprocedural::set_value(p0: &mut Obj, p1: u64)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interprocedural::transfer_identity(p0: Obj, p1: address)
   Owned:
     Obj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
 
 interprocedural::unwrap(p0: Wrapper)
+  returns:
+    [0]: Env(Formal(0).inner) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0).inner — env: {Formal(0): Tracked}
 
 interprocedural::unwrap_and_transfer(p0: Wrapper, p1: address)
   Owned:
     Obj (from p0.inner)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
 
 interprocedural::wrap(p0: Obj, p1: &mut tx_context::TxContext)
   writes:
     p1
+  returns:
+    [0]: {inner: Env(Formal(0))} — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interprocedural::wrap_and_transfer(p0: Obj, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p2
   Owned:
     Wrapper (created)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
+    Formal(2) — env: {Formal(2): Tracked}

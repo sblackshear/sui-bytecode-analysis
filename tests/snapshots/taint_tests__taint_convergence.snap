@@ -1,0 +1,13 @@
+---
+source: tests/taint_tests.rs
+expression: output
+---
+fun traverse_left  blocks=5  iterations=17
+  returns:
+    [0]: _ — env: {Formal(0): Tracked, Formal(1): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[_] — env: {Formal(0): Tracked}
+    Formal(0)[_].left — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(0)[_]/* — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(0): Tracked, Formal(1): Tracked}

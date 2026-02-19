@@ -5,7 +5,12 @@ expression: output
 visibility::increment(p0: &mut Widget)
   writes:
     p0
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 visibility::reset(p0: &mut Widget)
   writes:
     p0.score
+  taint:
+    Formal(0) — sources: [EntryInput]; env: {Formal(0): Tracked}
+    Formal(0).score — sources: [EntryInput]; env: {Formal(0): Tracked}

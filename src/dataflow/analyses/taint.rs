@@ -91,6 +91,8 @@ pub struct TaintSummary {
     pub taint: AccessPathTrie<Trace>,
     /// Per-return-index abstract values (same as write-set).
     pub return_values: Vec<Value>,
+    /// Per-return-index taint traces (resolved from aliases at Return sites).
+    pub return_taint: Vec<Trace>,
     /// Reports collected during analysis of this function.
     pub reports: Vec<TaintReport>,
     /// Number of worklist iterations the analysis required.
@@ -99,9 +101,43 @@ pub struct TaintSummary {
 
 impl fmt::Display for TaintSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.reports.is_empty() {
-            writeln!(f, "  taint: no flows")?;
-        } else {
+        // Return values with taint traces
+        if !self.return_values.is_empty()
+            && self
+                .return_values
+                .iter()
+                .any(|v| !matches!(v, Value::Unknown))
+        {
+            writeln!(f, "  returns:")?;
+            for (i, val) in self.return_values.iter().enumerate() {
+                let taint = self.return_taint.get(i);
+                let has_taint = taint.map_or(false, |t| !t.is_empty());
+                if has_taint {
+                    writeln!(f, "    [{}]: {} — {}", i, val, taint.unwrap())?;
+                } else {
+                    writeln!(f, "    [{}]: {}", i, val)?;
+                }
+            }
+        } else if self.return_taint.iter().any(|t| !t.is_empty()) {
+            // Value is Unknown but taint still tracks the flow (e.g., writes into vectors)
+            writeln!(f, "  returns:")?;
+            for (i, taint) in self.return_taint.iter().enumerate() {
+                if !taint.is_empty() {
+                    let val = self.return_values.get(i).unwrap_or(&Value::Unknown);
+                    writeln!(f, "    [{}]: {} — {}", i, val, taint)?;
+                }
+            }
+        }
+        // Taint trie (formal-rooted paths with taint provenance)
+        let taint_paths: Vec<_> = self.taint.iter_paths();
+        if !taint_paths.is_empty() {
+            writeln!(f, "  taint:")?;
+            for (path, trace) in &taint_paths {
+                writeln!(f, "    {} — {}", path, trace)?;
+            }
+        }
+        // Reports (source→sink flows)
+        if !self.reports.is_empty() {
             writeln!(f, "  taint flows:")?;
             for report in &self.reports {
                 writeln!(f, "    {}", report)?;
@@ -1100,13 +1136,28 @@ pub fn analyze(
         }
     }
 
-    // Extract return values
+    // Extract return values and return taint
+    let mut return_taint: Option<Vec<Trace>> = None;
+
     for (_label, block) in &func.basic_blocks {
         if let Some(Instruction::Return(trivials)) = block.instructions.last() {
             let post = &state_map[_label].post;
             let values: Vec<Value> = trivials
                 .iter()
                 .map(|t| resolve_value(&post.base, t))
+                .collect();
+            let taints: Vec<Trace> = trivials
+                .iter()
+                .map(|t| {
+                    let aliases = resolve_trivial(&post.base, t);
+                    let mut trace = Trace::empty();
+                    for ap in aliases.iter() {
+                        if let Some(t) = post.taint.get_access_path(ap) {
+                            trace.join(t);
+                        }
+                    }
+                    trace
+                })
                 .collect();
             match &mut return_values {
                 None => {
@@ -1116,6 +1167,18 @@ pub fn analyze(
                     for (i, val) in values.into_iter().enumerate() {
                         if i < existing.len() {
                             existing[i].join(&val);
+                        }
+                    }
+                }
+            }
+            match &mut return_taint {
+                None => {
+                    return_taint = Some(taints);
+                }
+                Some(existing) => {
+                    for (i, t) in taints.into_iter().enumerate() {
+                        if i < existing.len() {
+                            existing[i].join(&t);
                         }
                     }
                 }
@@ -1135,6 +1198,7 @@ pub fn analyze(
     TaintSummary {
         taint: summary_taint,
         return_values: return_values.unwrap_or_default(),
+        return_taint: return_taint.unwrap_or_default(),
         reports,
         iterations,
     }

@@ -5,9 +5,18 @@ expression: output
 options::destroy_some_then_transfer(p0: MyObj, p1: address)
   Owned:
     InnerObj (from p0.inner[0])
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0).inner — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
 
 options::extract_then_transfer(p0: &mut MyObj, p1: address)
   writes:
     p0.inner[0]
   Owned:
     InnerObj (from p0.inner[0])
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).inner — env: {Formal(0).inner: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]

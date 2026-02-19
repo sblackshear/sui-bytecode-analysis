@@ -5,7 +5,15 @@ expression: output
 conditionals::conditional_write(p0: &mut Counter, p1: bool)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 conditionals::one_branch_write(p0: &mut Counter, p1: bool)
   writes:
     p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
