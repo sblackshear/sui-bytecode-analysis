@@ -377,28 +377,30 @@ pub fn format_summary_pretty(
     }
 
     // Ownership flows
-    for (ownership, set) in &summary.ownership_flows {
-        if set.is_empty() {
+    for (ownership, inner) in &summary.ownership_flows {
+        if inner.is_empty() {
             continue;
         }
         writeln!(out, "  {}:", ownership).unwrap();
-        for (path, ty) in set.iter() {
+        for ((path, ty), guard) in inner {
             let type_display = format_type_for_display(ty, module_name);
-            match path.root() {
+            let base = match path.root() {
                 Root::Formal(_) => {
-                    writeln!(
-                        out,
-                        "    {} (from {})",
-                        type_display,
-                        format_path_pretty(path)
-                    )
-                    .unwrap();
+                    format!("{} (from {})", type_display, format_path_pretty(path))
                 }
                 Root::Pack { .. } => {
-                    writeln!(out, "    {} (created)", type_display).unwrap();
+                    format!("{} (created)", type_display)
                 }
                 _ => {
-                    writeln!(out, "    {} (returned)", type_display).unwrap();
+                    format!("{} (returned)", type_display)
+                }
+            };
+            if guard.is_unconditional() {
+                writeln!(out, "    {}", base).unwrap();
+            } else {
+                match format_guard_pretty(guard) {
+                    None => writeln!(out, "    {}", base).unwrap(),
+                    Some(s) => writeln!(out, "    {} when {}", base, s).unwrap(),
                 }
             }
         }

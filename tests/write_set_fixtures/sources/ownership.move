@@ -57,4 +57,16 @@ module test_addr::ownership {
         let wrapper = Wrapper { id: object::new(ctx), obj: inner };
         transfer::share_object(wrapper);
     }
+
+    // Conditional ownership: share on one branch, freeze on the other.
+    // Expected ownership_flows:
+    //   Shared → {Formal(0)} when p1
+    //   Immutable → {Formal(0)} when (!p1)
+    public fun conditional_ownership(obj: MyObj, flag: bool) {
+        if (flag) {
+            transfer::share_object(obj);
+        } else {
+            transfer::freeze_object(obj);
+        };
+    }
 }

@@ -2,6 +2,12 @@
 source: tests/write_set_tests.rs
 expression: output
 ---
+ownership::conditional_ownership(p0: MyObj, p1: bool)
+  Immutable:
+    MyObj (from p0) when (!p1)
+  Shared:
+    MyObj (from p0) when p1
+
 ownership::create_and_share(p0: &mut tx_context::TxContext)
   writes:
     p0

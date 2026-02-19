@@ -44,6 +44,11 @@ use crate::value::{BoolExp, BytecodeLoc, Simplified, Value};
 
 type Type = normalized::Type<Symbol>;
 
+/// Inner map for ownership flows: keyed by (access path, type), valued by the
+/// guard under which that flow occurs. When the same path+type appears on
+/// multiple control-flow paths, guards are joined (intersected).
+pub type OwnershipFlowMap = BTreeMap<Ownership, BTreeMap<(AccessPath, Type), Guard>>;
+
 // =============================================================================
 // Tracked marker domain
 
@@ -175,8 +180,9 @@ pub struct WriteSetState {
     pub base: BaseState,
     /// Access paths written so far, each annotated with its guard.
     pub writes: AccessPathTrie<Guard>,
-    /// Access paths with their types flowing into each ownership category.
-    pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+    /// Access paths with their types flowing into each ownership category,
+    /// each annotated with the guard under which the flow occurs.
+    pub ownership_flows: OwnershipFlowMap,
     /// Guard context: conditions that hold on all paths to the current point.
     pub guard_context: Guard,
 }
@@ -209,13 +215,23 @@ impl AbstractDomain for WriteSetState {
         changed = changed.combine(self.writes.join(&other.writes));
         changed = changed.combine(self.guard_context.join(&other.guard_context));
         // Join ownership flows pointwise.
-        for (ownership, other_set) in &other.ownership_flows {
+        for (ownership, other_inner) in &other.ownership_flows {
             match self.ownership_flows.get_mut(ownership) {
-                Some(my_set) => {
-                    changed = changed.combine(my_set.join(other_set));
+                Some(my_inner) => {
+                    for (key, other_guard) in other_inner {
+                        match my_inner.get_mut(key) {
+                            Some(my_guard) => {
+                                changed = changed.combine(my_guard.join(other_guard));
+                            }
+                            None => {
+                                my_inner.insert(key.clone(), other_guard.clone());
+                                changed = JoinResult::Changed;
+                            }
+                        }
+                    }
                 }
                 None => {
-                    self.ownership_flows.insert(*ownership, other_set.clone());
+                    self.ownership_flows.insert(*ownership, other_inner.clone());
                     changed = JoinResult::Changed;
                 }
             }
@@ -292,18 +308,28 @@ fn extract_object_type(ty: &Type, unwrap: bool) -> Option<Type> {
     }
 }
 
-/// Record ownership flows with type information.
+/// Record ownership flows with type and guard information.
 /// If no type is available, uses a sentinel U8 type as placeholder.
+/// When the same (path, type) already exists, guards are joined.
 fn record_ownership_flow_with_type(
-    ownership_flows: &mut BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+    ownership_flows: &mut OwnershipFlowMap,
     ownership: Ownership,
     aliases: &AliasSet,
     ty: Option<Type>,
+    guard: &Guard,
 ) {
-    let set = ownership_flows.entry(ownership).or_default();
+    let inner = ownership_flows.entry(ownership).or_default();
     for ap in aliases.iter() {
         let actual_ty = ty.clone().unwrap_or(Type::U8);
-        set.insert((ap.clone(), actual_ty));
+        let key = (ap.clone(), actual_ty);
+        match inner.get_mut(&key) {
+            Some(existing_guard) => {
+                existing_guard.join(guard);
+            }
+            None => {
+                inner.insert(key, guard.clone());
+            }
+        }
     }
 }
 
@@ -581,6 +607,7 @@ impl<'a> WriteSet<'a> {
                             spec.ownership,
                             &aliases,
                             ty,
+                            &state.guard_context.clone(),
                         );
                     }
                 }
@@ -1086,16 +1113,29 @@ fn apply_summary(
     state.writes.debug_assert_valid();
 
     // 3. Substitute and merge ownership flows.
-    for (ownership, set) in &summary.ownership_flows {
-        for (path, ty) in set.iter() {
+    for (ownership, inner) in &summary.ownership_flows {
+        for ((path, ty), callee_guard) in inner {
             match path.root() {
                 Root::Formal(i) => {
                     let formal_idx = *i;
                     if formal_idx >= arg_aliases.len() {
                         continue;
                     }
+                    // Combine callee guard with caller's guard context
+                    let substituted_guard = callee_guard.substitute(&arg_values);
+                    let combined_guard = Guard {
+                        clauses: state
+                            .guard_context
+                            .clauses
+                            .union(&substituted_guard.clauses)
+                            .cloned()
+                            .collect(),
+                        has_unknown: state.guard_context.has_unknown
+                            || substituted_guard.has_unknown,
+                        top: false,
+                    };
                     let callee_offsets = path.offsets();
-                    let caller_set = state.ownership_flows.entry(*ownership).or_default();
+                    let caller_inner = state.ownership_flows.entry(*ownership).or_default();
                     for caller_alias in arg_aliases[formal_idx].iter() {
                         let mut new_path = caller_alias.clone();
                         // If the caller alias ends with Wildcard, callee offsets
@@ -1105,14 +1145,42 @@ fn apply_summary(
                                 new_path.add_offset(substitute_offset(offset, &arg_values));
                             }
                         }
-                        caller_set.insert((new_path, ty.clone()));
+                        let key = (new_path, ty.clone());
+                        match caller_inner.get_mut(&key) {
+                            Some(existing) => {
+                                existing.join(&combined_guard);
+                            }
+                            None => {
+                                caller_inner.insert(key, combined_guard.clone());
+                            }
+                        }
                     }
                 }
                 Root::Pack { .. } => {
                     // Pack roots represent callee-created objects. Keep as-is:
                     // the display shows them as "(created)" which is correct.
-                    let caller_set = state.ownership_flows.entry(*ownership).or_default();
-                    caller_set.insert((path.clone(), ty.clone()));
+                    let substituted_guard = callee_guard.substitute(&arg_values);
+                    let combined_guard = Guard {
+                        clauses: state
+                            .guard_context
+                            .clauses
+                            .union(&substituted_guard.clauses)
+                            .cloned()
+                            .collect(),
+                        has_unknown: state.guard_context.has_unknown
+                            || substituted_guard.has_unknown,
+                        top: false,
+                    };
+                    let caller_inner = state.ownership_flows.entry(*ownership).or_default();
+                    let key = (path.clone(), ty.clone());
+                    match caller_inner.get_mut(&key) {
+                        Some(existing) => {
+                            existing.join(&combined_guard);
+                        }
+                        None => {
+                            caller_inner.insert(key, combined_guard);
+                        }
+                    }
                 }
                 _ => {
                     // Local/Return/CallReturn — skip
@@ -1170,8 +1238,9 @@ fn apply_summary(
 pub struct FunctionSummary {
     /// Access paths that the function may write, each annotated with its guard.
     pub writes: AccessPathTrie<Guard>,
-    /// Access paths with their types flowing into each ownership function category.
-    pub ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+    /// Access paths with their types flowing into each ownership function category,
+    /// each annotated with the guard under which the flow occurs.
+    pub ownership_flows: OwnershipFlowMap,
     /// Per-return-index abstract values. `Env(Formal(i).offsets)` tracks that
     /// the return value is (or contains) the i-th formal with the given offsets.
     /// Used by interprocedural analysis to propagate identity across call sites.
@@ -1185,8 +1254,8 @@ impl fmt::Display for FunctionSummary {
             writeln!(f, "  ownership_flows: {{}}")?;
         } else {
             writeln!(f, "  ownership_flows:")?;
-            for (ownership, set) in &self.ownership_flows {
-                writeln!(f, "    {}: {:?}", ownership, set)?;
+            for (ownership, inner) in &self.ownership_flows {
+                writeln!(f, "    {}: {:?}", ownership, inner)?;
             }
         }
         Ok(())
@@ -1310,6 +1379,29 @@ fn propagate_to_successors(
 ///
 /// `num_params` is the number of formal parameters (locals 0..num_params are
 /// treated as formals). `module_id` and `func_name` identify the function
+/// Merge `source` ownership flows into `target`, joining guards for matching keys.
+fn merge_ownership_flows(target: &mut OwnershipFlowMap, source: &OwnershipFlowMap) {
+    for (ownership, source_inner) in source {
+        match target.get_mut(ownership) {
+            Some(target_inner) => {
+                for (key, source_guard) in source_inner {
+                    match target_inner.get_mut(key) {
+                        Some(target_guard) => {
+                            target_guard.join(source_guard);
+                        }
+                        None => {
+                            target_inner.insert(key.clone(), source_guard.clone());
+                        }
+                    }
+                }
+            }
+            None => {
+                target.insert(*ownership, source_inner.clone());
+            }
+        }
+    }
+}
+
 /// globally for allocation-site abstraction in `Value::FreshUID`.
 ///
 /// When `summaries` is `Some`, calls to functions with entries in the map
@@ -1386,7 +1478,7 @@ pub fn analyze(
 
     // Extract summary: merge the post-states of all exit blocks.
     let mut writes = AccessPathTrie::new();
-    let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
+    let mut ownership_flows: OwnershipFlowMap = BTreeMap::new();
     let mut return_values: Option<Vec<Value>> = None;
 
     // Actually, writes and ownership_flows accumulate monotonically through
@@ -1394,16 +1486,7 @@ pub fn analyze(
     // post-state of an exit block, or more simply, merge all post-states.
     for (_label, bs) in &state_map {
         writes.join(&bs.post.writes);
-        for (ownership, set) in &bs.post.ownership_flows {
-            match ownership_flows.get_mut(ownership) {
-                Some(my_set) => {
-                    my_set.join(set);
-                }
-                None => {
-                    ownership_flows.insert(*ownership, set.clone());
-                }
-            }
-        }
+        merge_ownership_flows(&mut ownership_flows, &bs.post.ownership_flows);
     }
 
     // Extract return values from Return instructions at exit blocks.
@@ -1506,21 +1589,12 @@ fn analyze_with_scc(
     }
 
     let mut writes = AccessPathTrie::new();
-    let mut ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>> = BTreeMap::new();
+    let mut ownership_flows: OwnershipFlowMap = BTreeMap::new();
     let mut return_values: Option<Vec<Value>> = None;
 
     for (_label, bs) in &state_map {
         writes.join(&bs.post.writes);
-        for (ownership, set) in &bs.post.ownership_flows {
-            match ownership_flows.get_mut(ownership) {
-                Some(my_set) => {
-                    my_set.join(set);
-                }
-                None => {
-                    ownership_flows.insert(*ownership, set.clone());
-                }
-            }
-        }
+        merge_ownership_flows(&mut ownership_flows, &bs.post.ownership_flows);
     }
 
     for (_label, block) in &func.basic_blocks {
@@ -2065,7 +2139,7 @@ mod tests {
         let summary = analyze(&func, 1);
         let owned_set = summary.ownership_flows.get(&Ownership::Owned).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(owned_set.iter().any(|(ap, _)| ap == &formal0));
+        assert!(owned_set.keys().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -2097,7 +2171,7 @@ mod tests {
         let summary = analyze(&func, 1);
         let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(shared_set.iter().any(|(ap, _)| ap == &formal0));
+        assert!(shared_set.keys().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -2129,7 +2203,7 @@ mod tests {
         let summary = analyze(&func, 1);
         let imm_set = summary.ownership_flows.get(&Ownership::Immutable).unwrap();
         let formal0 = AccessPath::new_root(Root::formal(0));
-        assert!(imm_set.iter().any(|(ap, _)| ap == &formal0));
+        assert!(imm_set.keys().any(|(ap, _)| ap == &formal0));
     }
 
     #[test]
@@ -2187,7 +2261,7 @@ mod tests {
         let summary = analyze(&func, 0);
         let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let cr_path = AccessPath::new_root(Root::call_return(0, 0, 0));
-        assert!(shared_set.iter().any(|(ap, _)| ap == &cr_path));
+        assert!(shared_set.keys().any(|(ap, _)| ap == &cr_path));
     }
 
     #[test]
@@ -2341,7 +2415,7 @@ mod tests {
         let summary = analyze(&func, 0);
         let shared_set = summary.ownership_flows.get(&Ownership::Shared).unwrap();
         let pack_path = AccessPath::new_root(Root::pack(0, 0));
-        assert!(shared_set.iter().any(|(ap, _)| ap == &pack_path));
+        assert!(shared_set.keys().any(|(ap, _)| ap == &pack_path));
     }
 
     #[test]
@@ -3026,7 +3100,7 @@ mod tests {
             ],
         );
         assert!(
-            owned_set.iter().any(|(ap, _)| ap == &expected_path),
+            owned_set.keys().any(|(ap, _)| ap == &expected_path),
             "Expected Formal(0).opt[0] in Owned flows, got: {:?}",
             owned_set
         );
@@ -3073,7 +3147,7 @@ mod tests {
     /// Helper: create a FunctionSummary for testing apply_summary.
     fn make_summary(
         writes: AccessPathTrie<Guard>,
-        ownership_flows: BTreeMap<Ownership, SetDomain<(AccessPath, Type)>>,
+        ownership_flows: OwnershipFlowMap,
         return_values: Vec<Value>,
     ) -> FunctionSummary {
         FunctionSummary {
@@ -3183,11 +3257,11 @@ mod tests {
     fn test_apply_summary_ownership_flow() {
         // Callee: fun send(obj: Obj) { transfer(obj, ...); }
         // ownership_flows: {Owned: {(Formal(0), Type)}}
-        let mut ownership_flows = BTreeMap::new();
+        let mut ownership_flows: OwnershipFlowMap = BTreeMap::new();
         let formal_path = AccessPath::new_root(Root::formal(0));
-        let mut set = SetDomain::default();
-        set.insert((formal_path, Type::U64));
-        ownership_flows.insert(Ownership::Owned, set);
+        let mut inner = BTreeMap::new();
+        inner.insert((formal_path, Type::U64), Guard::unconditional());
+        ownership_flows.insert(Ownership::Owned, inner);
 
         let summary = make_summary(AccessPathTrie::new(), ownership_flows, vec![]);
 
@@ -3208,7 +3282,7 @@ mod tests {
         // Caller's Owned flows should include Formal(1)
         let owned = state.ownership_flows.get(&Ownership::Owned).unwrap();
         let expected = AccessPath::new_root(Root::formal(1));
-        assert!(owned.iter().any(|(path, _)| *path == expected));
+        assert!(owned.keys().any(|(path, _)| *path == expected));
     }
 
     #[test]
@@ -3216,10 +3290,13 @@ mod tests {
         // Callee creates a new object and transfers it.
         // ownership_flows: {Owned: {(Pack{B0,0}, Type)}}
         let pack_root = Root::pack(0, 0);
-        let mut ownership_flows = BTreeMap::new();
-        let mut set = SetDomain::default();
-        set.insert((AccessPath::new_root(pack_root.clone()), Type::U64));
-        ownership_flows.insert(Ownership::Owned, set);
+        let mut ownership_flows: OwnershipFlowMap = BTreeMap::new();
+        let mut inner = BTreeMap::new();
+        inner.insert(
+            (AccessPath::new_root(pack_root.clone()), Type::U64),
+            Guard::unconditional(),
+        );
+        ownership_flows.insert(Ownership::Owned, inner);
 
         let summary = make_summary(AccessPathTrie::new(), ownership_flows, vec![]);
 
@@ -3232,7 +3309,7 @@ mod tests {
         let owned = state.ownership_flows.get(&Ownership::Owned).unwrap();
         assert!(
             owned
-                .iter()
+                .keys()
                 .any(|(path, _)| *path == AccessPath::new_root(pack_root.clone()))
         );
     }
