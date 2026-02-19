@@ -1,0 +1,30 @@
+---
+source: tests/taint_tests.rs
+assertion_line: 202
+expression: output
+---
+env_propagation::compute(p0: u64)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+
+env_propagation::extract(p0: Voucher)
+  returns:
+    [0]: Env(Formal(0).amount) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).amount — env: {Formal(0): Tracked}
+
+env_propagation::do_split_internal(p0: u64, p1: &mut balance::Balance<T0>)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}; sinks: [CoinSplit]
+    Formal(1) — env: {Formal(1): Tracked}
+
+env_propagation::split_with_voucher(p0: Voucher, p1: &mut balance::Balance<T0>)
+  taint:
+    Formal(0) — sources: [EntryInput]; env: {Formal(0): Tracked}
+    Formal(0).amount — sources: [EntryInput]; env: {Formal(0): Tracked}; sinks: [CoinSplit]
+    Formal(1) — sources: [EntryInput]; env: {Formal(1): Tracked}
+  taint flows:
+    EntryInput ~> CoinSplit at 0x0::env_propagation::do_split_internal:B0:5

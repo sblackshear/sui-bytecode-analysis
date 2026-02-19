@@ -782,6 +782,7 @@ fn resolve_callee_trace(
                     }
                     if let Some(caller_trace) = state.taint.get_access_path(&lookup_path) {
                         resolved.sources.known.join(&caller_trace.sources.known);
+                        resolved.sources.env.join(&caller_trace.sources.env);
                     }
                 }
             }

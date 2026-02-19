@@ -7,11 +7,13 @@
 //! runs taint analysis on each function, and snapshots the formatted output.
 //! Also asserts that the worklist converges within a reasonable iteration count.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use move_binary_format::CompiledModule;
 use move_stackless_bytecode_2::ast;
 use move_symbol_pool::Symbol;
+use sui_bytecode_analysis::call_graph::FunctionId;
 use sui_bytecode_analysis::dataflow::analyses::taint;
 use sui_bytecode_analysis::display;
 use sui_move_build::BuildConfig;
@@ -105,4 +107,102 @@ fn test_taint_convergence() {
     }
 
     insta::assert_snapshot!("taint_convergence", output);
+}
+
+// ── Interprocedural taint tests ─────────────────────────────────────────────
+
+/// Interprocedural taint test: env source propagation through function calls.
+///
+/// Verifies that when a value flows from an entry parameter through a chain
+/// of non-entry function calls to a `balance::split` sink, the taint analysis
+/// attributes the CoinSplit sink back to the originating entry parameter.
+///
+/// The `do_split_internal` function passes its `amount` parameter through
+/// `compute()` before calling `balance::split`. Because `do_split_internal` is
+/// not an entry function, `amount` (Formal(0)) only has env sources.
+/// `resolve_callee_trace` must propagate those env sources so the dependency
+/// chain survives.
+///
+/// We drive the analysis manually in topological order (callees first)
+/// for just the test module's functions, avoiding a pre-existing framework
+/// wildcard assertion issue.
+#[test]
+fn test_taint_env_propagation() {
+    let modules = compile_fixture();
+    let bytecode = to_stackless(modules.clone());
+
+    let compiled_module = modules
+        .iter()
+        .find(|m| m.self_id().name().as_str() == "env_propagation")
+        .expect("compiled module not found for env_propagation");
+
+    // Collect functions in the test module and determine analysis order.
+    // Topological order: compute, extract → do_split_internal → split_with_voucher
+    // (callees before callers).
+    let analysis_order = [
+        "compute",
+        "extract",
+        "do_split_internal",
+        "split_with_voucher",
+    ];
+    let entry_functions = ["split_with_voucher"];
+
+    let mut summaries: BTreeMap<FunctionId, taint::TaintSummary> = BTreeMap::new();
+    let mut output = String::new();
+
+    for pkg in &bytecode.packages {
+        for (mname, module) in &pkg.modules {
+            if mname.as_str() != "env_propagation" {
+                continue;
+            }
+
+            for func_name_str in &analysis_order {
+                let fname = module
+                    .functions
+                    .keys()
+                    .find(|s| s.as_str() == *func_name_str)
+                    .unwrap_or_else(|| panic!("function {} not found", func_name_str));
+                let func = &module.functions[fname];
+                if func.basic_blocks.is_empty() {
+                    continue;
+                }
+
+                let (param_types, num_params) =
+                    display::resolve_params(compiled_module, fname.as_str(), "env_propagation");
+                let module_id = move_binary_format::normalized::ModuleId {
+                    address: pkg.address,
+                    name: *mname,
+                };
+
+                let is_entry = entry_functions.contains(func_name_str);
+                let summary = taint::analyze(
+                    func,
+                    num_params,
+                    module_id.clone(),
+                    *fname,
+                    is_entry,
+                    Some(&summaries),
+                );
+
+                // Format for snapshot
+                let params: Vec<String> = param_types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| format!("p{}: {}", i, ty))
+                    .collect();
+                output.push_str(&format!(
+                    "env_propagation::{}({})\n",
+                    fname,
+                    params.join(", ")
+                ));
+                output.push_str(&format!("{}", summary));
+                output.push('\n');
+
+                let func_id = (module_id, *fname);
+                summaries.insert(func_id, summary);
+            }
+        }
+    }
+
+    insta::assert_snapshot!("taint_env_propagation", output);
 }
