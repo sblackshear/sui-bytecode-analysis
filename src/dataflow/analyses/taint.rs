@@ -730,6 +730,43 @@ fn substitute_offset(offset: &Offset, arg_values: &[Value]) -> Offset {
     }
 }
 
+/// Resolve a callee trace's env sources against the caller's taint state,
+/// producing a trace with only concrete (known) sources, sinks, etc.
+///
+/// For each env source `Formal(j)` in the callee trace, looks up the caller's
+/// taint for the corresponding actual argument and pulls in its known sources.
+fn resolve_callee_trace(
+    callee_trace: &Trace,
+    state: &TaintState,
+    arg_aliases: &[AliasSet],
+    arg_values: &[Value],
+) -> Trace {
+    let mut resolved = Trace::empty();
+    resolved.sources.known.join(&callee_trace.sources.known);
+    resolved.sinks.join(&callee_trace.sinks);
+    resolved.passthroughs.join(&callee_trace.passthroughs);
+    resolved.sanitizers.join(&callee_trace.sanitizers);
+
+    for (env_path, _) in callee_trace.sources.env.iter_paths() {
+        if let Root::Formal(env_idx) = env_path.root() {
+            let env_formal = *env_idx;
+            if env_formal < arg_aliases.len() {
+                for caller_alias in arg_aliases[env_formal].iter() {
+                    let mut lookup_path = caller_alias.clone();
+                    for offset in env_path.offsets() {
+                        lookup_path.add_offset(substitute_offset(offset, arg_values));
+                    }
+                    if let Some(caller_trace) = state.taint.get_access_path(&lookup_path) {
+                        resolved.sources.known.join(&caller_trace.sources.known);
+                    }
+                }
+            }
+        }
+    }
+
+    resolved
+}
+
 /// Apply a callee's taint summary at a call site.
 ///
 /// For each Formal(i)-rooted path in the callee summary:
@@ -761,45 +798,8 @@ fn apply_taint_summary(
                 }
                 let callee_offsets = path.offsets();
 
-                // Resolve env sources: for each env source Formal(j) in the
-                // callee trace, look up the caller's taint at arg j.
-                let mut resolved_trace = Trace::empty();
-                // Copy known sources from callee
-                resolved_trace
-                    .sources
-                    .known
-                    .join(&callee_trace.sources.known);
-                // Copy sinks from callee
-                resolved_trace.sinks.join(&callee_trace.sinks);
-                // Copy passthroughs from callee
-                resolved_trace.passthroughs.join(&callee_trace.passthroughs);
-                resolved_trace.sanitizers.join(&callee_trace.sanitizers);
-
-                // Resolve env sources: look up each referenced formal's taint
-                // in the caller state
-                for (env_path, _) in callee_trace.sources.env.iter_paths() {
-                    if let Root::Formal(env_idx) = env_path.root() {
-                        let env_formal = *env_idx;
-                        if env_formal < arg_aliases.len() {
-                            // Look up caller's taint for this arg
-                            for caller_alias in arg_aliases[env_formal].iter() {
-                                let mut lookup_path = caller_alias.clone();
-                                for offset in env_path.offsets() {
-                                    lookup_path.add_offset(substitute_offset(offset, &arg_values));
-                                }
-                                if let Some(caller_trace) =
-                                    state.taint.get_access_path(&lookup_path)
-                                {
-                                    // Pull caller's known sources into the resolved trace
-                                    resolved_trace
-                                        .sources
-                                        .known
-                                        .join(&caller_trace.sources.known);
-                                }
-                            }
-                        }
-                    }
-                }
+                let resolved_trace =
+                    resolve_callee_trace(callee_trace, state, &arg_aliases, &arg_values);
 
                 if resolved_trace.is_empty() {
                     continue;
@@ -824,7 +824,7 @@ fn apply_taint_summary(
         }
     }
 
-    // 2. Bind return values (same pattern as write-set).
+    // 2. Bind return values and propagate return taint.
     for (return_idx, r) in lhs.iter().enumerate() {
         if return_idx < summary.return_values.len() {
             let callee_ret = &summary.return_values[return_idx];
@@ -842,11 +842,27 @@ fn apply_taint_summary(
                 }
                 _ => {
                     let pack_root = Root::pack(label, idx);
-                    state.base.reg_aliases.insert(
-                        r.name,
-                        SetDomain::singleton(AccessPath::new_root(pack_root)),
-                    );
+                    let pack_path = AccessPath::new_root(pack_root);
+                    state
+                        .base
+                        .reg_aliases
+                        .insert(r.name, SetDomain::singleton(pack_path.clone()));
                     state.base.reg_values.insert(r.name, substituted);
+
+                    // Apply return taint: resolve env sources and set taint
+                    // on the fresh Pack root so callers see the data flow.
+                    if let Some(ret_trace) = summary.return_taint.get(return_idx) {
+                        if !ret_trace.is_empty() {
+                            let resolved =
+                                resolve_callee_trace(ret_trace, state, &arg_aliases, &arg_values);
+                            if !resolved.is_empty() {
+                                state.taint.update_access_path(
+                                    pack_path, resolved,
+                                    true, // strong: fresh root, no prior data
+                                );
+                            }
+                        }
+                    }
                 }
             }
         } else {
