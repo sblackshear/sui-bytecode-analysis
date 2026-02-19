@@ -255,8 +255,32 @@ impl TransferFunctions for TaintTransfer<'_> {
                     }
 
                     RValue::Primitive { op, args } => {
+                        // Collect taint from all inputs BEFORE base update
+                        let mut merged_trace = Trace::empty();
+                        for arg in args.iter() {
+                            let arg_aliases = resolve_trivial(&state.base, arg);
+                            for ap in arg_aliases.iter() {
+                                if let Some(trace) = state.taint.get_access_path(ap) {
+                                    merged_trace.join(trace);
+                                }
+                            }
+                        }
+
                         base_assign_primitive(&mut state.base, lhs, op, args);
-                        // Primitives don't propagate taint
+
+                        // Propagate taint: if any input is tainted, output is tainted
+                        if !merged_trace.is_empty() {
+                            if let Some(r) = lhs.first() {
+                                let prim_path = AccessPath::new_root(Root::pack(label, idx));
+                                state
+                                    .base
+                                    .reg_aliases
+                                    .insert(r.name, SetDomain::singleton(prim_path.clone()));
+                                state
+                                    .taint
+                                    .update_access_path(prim_path, merged_trace, true);
+                            }
+                        }
                     }
                 }
             }
@@ -1202,6 +1226,32 @@ pub fn analyze(
         }
     }
 
+    // Propagate sinks from non-Formal paths to the Formal paths they depend
+    // on.  When a computed value (Pack path) carries sinks but only env
+    // sources, the sink would otherwise be lost because only Formal-rooted
+    // paths enter the summary.  By copying the sinks onto the corresponding
+    // Formal roots, callers that resolve the env sources will also see the
+    // sinks and can generate reports.
+    let sink_propagations: Vec<(AccessPath, SetDomain<Sink>)> = merged_taint
+        .iter_paths()
+        .iter()
+        .filter(|(path, trace)| !path.root().is_formal() && !trace.sinks.is_empty())
+        .flat_map(|(_path, trace)| {
+            trace
+                .env_formal_indexes()
+                .into_iter()
+                .map(|idx| (AccessPath::new_root(Root::formal(idx)), trace.sinks.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (formal_path, sinks) in sink_propagations {
+        if let Some(existing_trace) = merged_taint.get_access_path(&formal_path) {
+            let mut updated = existing_trace.clone();
+            updated.sinks.join(&sinks);
+            merged_taint.update_access_path(formal_path, updated, true);
+        }
+    }
+
     // Filter taint to Formal-rooted paths only (for summary)
     let summary_taint = merged_taint.filter_map_paths(|path, trace| {
         if path.root().is_formal() && !trace.is_empty() {
@@ -1231,7 +1281,7 @@ pub fn analyze(
 pub fn analyze_taint_interprocedural(
     stackless: &StacklessBytecode,
     call_graph: &CallGraph,
-    param_counts: &BTreeMap<(String, String), usize>,
+    param_counts: &BTreeMap<FunctionId, usize>,
     entry_functions: &std::collections::HashSet<FunctionId>,
 ) -> BTreeMap<FunctionId, TaintSummary> {
     // Build lookup map: FunctionId → (&Function, num_params, module_id, func_name, is_entry)
@@ -1251,9 +1301,7 @@ pub fn analyze_taint_interprocedural(
                     name: *module_name,
                 };
                 let func_id: FunctionId = (module_id.clone(), *func_name);
-                let num_params = *param_counts
-                    .get(&(module_name.to_string(), func_name.to_string()))
-                    .unwrap_or(&0);
+                let num_params = *param_counts.get(&func_id).unwrap_or(&0);
                 let is_entry = entry_functions.contains(&func_id) || func_name.as_str() == "init";
                 func_lookup.insert(func_id, (func, num_params, module_id, *func_name, is_entry));
             }
@@ -1299,6 +1347,17 @@ pub fn analyze_taint_interprocedural(
                 }
             }
         }
+    }
+
+    // Every function with a body should have a summary.
+    for func_id in func_lookup.keys() {
+        assert!(
+            summaries.contains_key(func_id),
+            "missing taint summary for 0x{}::{}::{}",
+            func_id.0.address.to_canonical_string(false),
+            func_id.0.name.as_str(),
+            func_id.1.as_str(),
+        );
     }
 
     summaries

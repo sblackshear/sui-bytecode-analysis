@@ -1648,7 +1648,7 @@ use move_stackless_bytecode_2::ast::StacklessBytecode;
 pub fn analyze_interprocedural(
     stackless: &StacklessBytecode,
     call_graph: &CallGraph,
-    param_counts: &BTreeMap<(String, String), usize>,
+    param_counts: &BTreeMap<FunctionId, usize>,
     native_summaries: BTreeMap<FunctionId, FunctionSummary>,
 ) -> BTreeMap<FunctionId, FunctionSummary> {
     // Build a lookup map from FunctionId → (&Function, num_params, module_id, func_name).
@@ -1668,11 +1668,14 @@ pub fn analyze_interprocedural(
                     name: *module_name,
                 };
                 let func_id: FunctionId = (module_id.clone(), *func_name);
-                let num_params = *param_counts
-                    .get(&(module_name.to_string(), func_name.to_string()))
-                    .unwrap_or_else(|| {
-                        panic!("param count not found for {}::{}", module_name, func_name)
-                    });
+                let num_params = *param_counts.get(&func_id).unwrap_or_else(|| {
+                    panic!(
+                        "param count not found for 0x{}::{}::{}",
+                        package.address.to_canonical_string(false),
+                        module_name,
+                        func_name
+                    )
+                });
                 func_lookup.insert(func_id, (func, num_params, module_id, *func_name));
             }
         }

@@ -3,6 +3,8 @@ source: tests/write_set_tests.rs
 expression: output
 ---
 read_ref::consume_pair(p0: Pair)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
   taint:
     Formal(0) — env: {Formal(0): Tracked}
     Formal(0).x — env: {Formal(0): Tracked}

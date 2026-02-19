@@ -15,10 +15,11 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use move_binary_format::CompiledModule;
 use move_core_types::account_address::AccountAddress;
+use move_symbol_pool::Symbol;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
-    call_graph::CallGraph,
+    call_graph::{CallGraph, FunctionId},
     corpus::{Corpus, PackageDir, load_modules},
     dataflow::analyses::{liveness, reaching_defs, taint, write_set},
     dependency, entrypoints, native_models, object_metadata,
@@ -275,17 +276,22 @@ fn run_dataflow(
     interprocedural: bool,
     run_taint: bool,
 ) -> Result<DataflowStats> {
-    // Build a map of (module_name, func_name) → num_params from compiled modules.
+    // Build a map of FunctionId → num_params from compiled modules.
     // Include framework modules so we have param counts for all functions in the model.
-    let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut param_counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
     for module in modules.iter().chain(dependency::framework_modules()) {
-        let self_id = module.self_id();
-        let module_name = self_id.name().to_string();
+        let self_handle = module.self_handle();
+        let addr = *module.address_identifier_at(self_handle.address);
+        let module_name_sym = Symbol::from(module.self_id().name().as_str());
         for func_def in module.function_defs() {
             let handle = module.function_handle_at(func_def.function);
-            let func_name = module.identifier_at(handle.name).to_string();
+            let func_name_sym = Symbol::from(module.identifier_at(handle.name).as_str());
             let sig = module.signature_at(handle.parameters);
-            param_counts.insert((module_name.clone(), func_name), sig.0.len());
+            let module_id = move_binary_format::normalized::ModuleId {
+                address: addr,
+                name: module_name_sym,
+            };
+            param_counts.insert((module_id, func_name_sym), sig.0.len());
         }
     }
 
@@ -359,15 +365,19 @@ fn run_dataflow(
                     if func.basic_blocks.is_empty() {
                         continue;
                     }
-                    let num_params = *param_counts
-                        .get(&(module_name.to_string(), func_name.to_string()))
-                        .unwrap_or_else(|| {
-                            panic!("param count not found for {}::{}", module_name, func_name)
-                        });
                     let module_id = move_binary_format::normalized::ModuleId {
                         address: package.address,
                         name: *module_name,
                     };
+                    let func_id: FunctionId = (module_id.clone(), *func_name);
+                    let num_params = *param_counts.get(&func_id).unwrap_or_else(|| {
+                        panic!(
+                            "param count not found for 0x{}::{}::{}",
+                            package.address.to_canonical_string(false),
+                            module_name,
+                            func_name
+                        )
+                    });
                     let _write_set_result =
                         write_set::analyze(func, num_params, module_id, *func_name, None);
                 }

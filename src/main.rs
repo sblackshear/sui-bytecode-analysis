@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
     BytecodeTestRunner, StubGenerator,
-    call_graph::CallGraph,
+    call_graph::{CallGraph, FunctionId},
     corpus,
     dataflow::analyses::{taint, write_set},
     dependency, display, entrypoints, graphql, native_models, object_metadata, package_diff,
@@ -147,6 +147,27 @@ impl From<CliNetwork> for graphql::SuiNetwork {
     }
 }
 
+/// Try to infer corpus root and dataset from a package path.
+///
+/// The corpus layout is `{corpus_root}/{dataset}/{prefix}/{pkg_id}/bytecode_modules/`.
+/// If `path` matches this convention, returns `(corpus_root, dataset)`.
+fn infer_corpus(path: &std::path::Path) -> Option<(PathBuf, String)> {
+    // path = .../corpus_root/dataset/0xNN/remaining
+    let prefix_dir = path.parent()?; // .../corpus_root/dataset/0xNN
+    let prefix_name = prefix_dir.file_name()?.to_str()?;
+    if !prefix_name.starts_with("0x") || prefix_name.len() != 4 {
+        return None;
+    }
+    let dataset_dir = prefix_dir.parent()?; // .../corpus_root/dataset
+    let dataset = dataset_dir.file_name()?.to_str()?.to_string();
+    let corpus_root = dataset_dir.parent()?; // .../corpus_root
+    // Sanity check: the dataset dir should exist and contain 0x-prefixed subdirs.
+    if !dataset_dir.is_dir() || !corpus_root.is_dir() {
+        return None;
+    }
+    Some((corpus_root.to_path_buf(), dataset))
+}
+
 /// Run the SummarizePackage command.
 fn run_summarize_package(
     path: PathBuf,
@@ -161,9 +182,23 @@ fn run_summarize_package(
         anyhow::bail!("no bytecode_modules/ in {}", path.display());
     }
 
-    let modules = if let Some(root) = corpus_root {
+    // Resolve corpus root: explicit flag, auto-detected from path, or none.
+    let corpus_config: Option<(PathBuf, String)> = if let Some(root) = corpus_root {
+        Some((root, dataset))
+    } else {
+        infer_corpus(&path).map(|(root, ds)| {
+            eprintln!(
+                "Auto-detected corpus: root={}, dataset={}",
+                root.display(),
+                ds
+            );
+            (root, ds)
+        })
+    };
+
+    let modules = if let Some((root, ds)) = corpus_config {
         // Resolve transitive dependencies via the corpus.
-        let corpus = corpus::Corpus::new(root, &dataset);
+        let corpus = corpus::Corpus::new(root, &ds);
         let pkg_modules = corpus::load_modules(&bytecode_dir)?;
         if pkg_modules.is_empty() {
             anyhow::bail!("no modules found");
@@ -250,7 +285,8 @@ fn run_summarize_package(
     };
 
     // Build param counts for all functions (needed for both modes).
-    let mut param_counts: std::collections::BTreeMap<(String, String), usize> =
+    // Key by FunctionId (includes address) to avoid collisions across packages.
+    let mut param_counts: std::collections::BTreeMap<FunctionId, usize> =
         std::collections::BTreeMap::new();
     for package in &stackless.packages {
         for (module_name, module) in &package.modules {
@@ -265,8 +301,12 @@ fn run_summarize_package(
                         func_name.as_str(),
                         module_name.as_str(),
                     );
-                    param_counts
-                        .insert((module_name.to_string(), func_name.to_string()), num_params);
+                    let module_id = move_binary_format::normalized::ModuleId {
+                        address: package.address,
+                        name: *module_name,
+                    };
+                    let func_id: FunctionId = (module_id, *func_name);
+                    param_counts.insert(func_id, num_params);
                 }
             }
         }
@@ -286,15 +326,12 @@ fn run_summarize_package(
                     if func.basic_blocks.is_empty() {
                         continue;
                     }
-                    let num_params = param_counts
-                        .get(&(module_name.to_string(), func_name.to_string()))
-                        .copied()
-                        .unwrap_or(0);
                     let module_id = move_binary_format::normalized::ModuleId {
                         address: package.address,
                         name: *module_name,
                     };
-                    let func_id = (module_id.clone(), *func_name);
+                    let func_id: FunctionId = (module_id.clone(), *func_name);
+                    let num_params = param_counts.get(&func_id).copied().unwrap_or(0);
                     let summary = write_set::analyze(func, num_params, module_id, *func_name, None);
                     summaries.insert(func_id, summary);
                 }
@@ -394,15 +431,12 @@ fn run_summarize_package(
                         if func.basic_blocks.is_empty() {
                             continue;
                         }
-                        let num_params = param_counts
-                            .get(&(module_name.to_string(), func_name.to_string()))
-                            .copied()
-                            .unwrap_or(0);
                         let module_id = move_binary_format::normalized::ModuleId {
                             address: package.address,
                             name: *module_name,
                         };
-                        let func_id = (module_id.clone(), *func_name);
+                        let func_id: FunctionId = (module_id.clone(), *func_name);
+                        let num_params = param_counts.get(&func_id).copied().unwrap_or(0);
                         let is_entry =
                             all_entrypoints.contains(&func_id) || func_name.as_str() == "init";
                         let summary =
@@ -431,6 +465,23 @@ fn run_summarize_package(
         } else {
             println!("\n=== Taint Flows ===");
             println!("  (no taint flows detected)");
+        }
+
+        // Display full taint summaries (return taint + taint trie)
+        let has_summaries = taint_summaries
+            .values()
+            .any(|s| !s.return_taint.is_empty() || !s.taint.is_empty());
+        if has_summaries {
+            println!("\n=== Taint Summaries ===");
+            for ((module_id, func_name), summary) in &taint_summaries {
+                let has_return_taint = summary.return_taint.iter().any(|t| !t.is_empty());
+                let has_taint_paths = !summary.taint.is_empty();
+                if !has_return_taint && !has_taint_paths {
+                    continue;
+                }
+                println!("\n{}::{}:", module_id.name.as_str(), func_name.as_str());
+                print!("{}", summary);
+            }
         }
     }
 

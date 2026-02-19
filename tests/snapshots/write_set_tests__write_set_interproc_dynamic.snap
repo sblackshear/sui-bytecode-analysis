@@ -3,6 +3,8 @@ source: tests/write_set_tests.rs
 expression: output_dynamic
 ---
 interproc_dynamic::compute_key(p0: u64)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
   taint:
     Formal(0) — env: {Formal(0): Tracked}
 

@@ -22,6 +22,8 @@ interprocedural::delegate_transfer(p0: Obj, p1: address)
     Formal(1) — env: {Formal(1): Tracked}
 
 interprocedural::double(p0: u64)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
   taint:
     Formal(0) — env: {Formal(0): Tracked}
 

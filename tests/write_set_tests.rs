@@ -203,15 +203,20 @@ fn test_write_set_interprocedural() {
     let call_graph = CallGraph::from_model(&model);
 
     // Build param counts from compiled modules (includes framework modules).
-    let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut param_counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
     for module in modules.iter().chain(dependency::framework_modules()) {
-        let self_id = module.self_id();
-        let module_name = self_id.name().to_string();
+        let self_handle = module.self_handle();
+        let addr = *module.address_identifier_at(self_handle.address);
+        let module_name_sym = Symbol::from(module.self_id().name().as_str());
         for func_def in module.function_defs() {
             let handle = module.function_handle_at(func_def.function);
-            let func_name = module.identifier_at(handle.name).to_string();
+            let func_name_sym = Symbol::from(module.identifier_at(handle.name).as_str());
             let sig = module.signature_at(handle.parameters);
-            param_counts.insert((module_name.clone(), func_name), sig.0.len());
+            let module_id = move_binary_format::normalized::ModuleId {
+                address: addr,
+                name: module_name_sym,
+            };
+            param_counts.insert((module_id, func_name_sym), sig.0.len());
         }
     }
 
