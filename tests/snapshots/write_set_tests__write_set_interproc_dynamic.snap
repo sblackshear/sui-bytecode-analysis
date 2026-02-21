@@ -3,17 +3,36 @@ source: tests/write_set_tests.rs
 expression: output_dynamic
 ---
 interproc_dynamic::compute_key(p0: u64)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 interproc_dynamic::mutate_child(p0: &mut Child)
   writes:
     p0.active
     p0.total_supply.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).active — env: {Formal(0): Tracked}
+    Formal(0).total_supply — env: {Formal(0): Tracked}
+    Formal(0).total_supply.value — env: {Formal(0): Tracked}
 
 interproc_dynamic::mutate_via_dynamic(p0: &mut Registry, p1: u64)
   writes:
     p0.{_}.*
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0)/{_}/* — sources: [DynamicFieldRead]; env: {Formal(0)/{_}/*: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 interproc_dynamic::mutate_via_dynamic_known_key(p0: &mut Registry, p1: u64)
   writes:
     p0.{p1}.active
     p0.{p1}.total_supply.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0)/{Env(Formal(1))} — env: {Formal(0)/{Env(Formal(1))}: Tracked}
+    Formal(1) — env: {Formal(1): Tracked}

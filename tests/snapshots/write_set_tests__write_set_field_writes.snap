@@ -3,16 +3,36 @@ source: tests/write_set_tests.rs
 expression: output
 ---
 field_writes::get_value(p0: &Counter)
+  returns:
+    [0]: Env(Formal(0).value) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
 
 field_writes::set_both(p0: &mut Pair, p1: u64, p2: u64)
   writes:
     p0.first
     p0.second
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).first — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(0).second — env: {Formal(0): Tracked, Formal(2): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 field_writes::set_nested(p0: &mut Nested, p1: u64)
   writes:
     p0.inner.x
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).inner — env: {Formal(0): Tracked}
+    Formal(0).inner.x — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 field_writes::set_value(p0: &mut Counter, p1: u64)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}

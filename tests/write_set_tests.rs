@@ -17,7 +17,7 @@ use move_binary_format::CompiledModule;
 use move_stackless_bytecode_2::ast;
 use move_symbol_pool::Symbol;
 use sui_bytecode_analysis::call_graph::{CallGraph, FunctionId};
-use sui_bytecode_analysis::dataflow::analyses::write_set;
+use sui_bytecode_analysis::dataflow::analyses::{taint, write_set};
 use sui_bytecode_analysis::{dependency, display, entrypoints};
 use sui_move_build::BuildConfig;
 
@@ -86,6 +86,11 @@ fn format_module(
                         compiled_module,
                     );
                     out.push_str(&text);
+
+                    let taint_summary =
+                        taint::analyze(func, num_params, module_id, *fname, false, None);
+                    out.push_str(&format!("{}", taint_summary));
+
                     out.push('\n');
                 }
             }
@@ -165,6 +170,8 @@ fn format_module_interprocedural(
                     };
                     let func_id = (module_id, *fname);
                     if let Some(summary) = summaries.get(&func_id) {
+                        let (_, num_params) =
+                            display::resolve_params(compiled_module, fname.as_str(), module_name);
                         let text = display::format_summary_pretty(
                             summary,
                             module_name,
@@ -172,6 +179,11 @@ fn format_module_interprocedural(
                             compiled_module,
                         );
                         out.push_str(&text);
+
+                        let taint_summary =
+                            taint::analyze(func, num_params, module_id, *fname, false, None);
+                        out.push_str(&format!("{}", taint_summary));
+
                         out.push('\n');
                     }
                 }
@@ -191,15 +203,20 @@ fn test_write_set_interprocedural() {
     let call_graph = CallGraph::from_model(&model);
 
     // Build param counts from compiled modules (includes framework modules).
-    let mut param_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut param_counts: BTreeMap<FunctionId, usize> = BTreeMap::new();
     for module in modules.iter().chain(dependency::framework_modules()) {
-        let self_id = module.self_id();
-        let module_name = self_id.name().to_string();
+        let self_handle = module.self_handle();
+        let addr = *module.address_identifier_at(self_handle.address);
+        let module_name_sym = Symbol::from(module.self_id().name().as_str());
         for func_def in module.function_defs() {
             let handle = module.function_handle_at(func_def.function);
-            let func_name = module.identifier_at(handle.name).to_string();
+            let func_name_sym = Symbol::from(module.identifier_at(handle.name).as_str());
             let sig = module.signature_at(handle.parameters);
-            param_counts.insert((module_name.clone(), func_name), sig.0.len());
+            let module_id = move_binary_format::normalized::ModuleId {
+                address: addr,
+                name: module_name_sym,
+            };
+            param_counts.insert((module_id, func_name_sym), sig.0.len());
         }
     }
 
@@ -272,6 +289,11 @@ fn format_module_entrypoints_only(
                         compiled_module,
                     );
                     out.push_str(&text);
+
+                    let taint_summary =
+                        taint::analyze(func, num_params, module_id, *fname, true, None);
+                    out.push_str(&format!("{}", taint_summary));
+
                     out.push('\n');
                 }
             }

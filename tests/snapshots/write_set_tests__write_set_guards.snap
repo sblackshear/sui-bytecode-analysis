@@ -1,60 +1,121 @@
 ---
 source: tests/write_set_tests.rs
-assertion_line: 132
 expression: output
 ---
 guards::assertion_guard(p0: &mut Counter)
   writes:
-    p0.label when (7 == Env(p0.value))
+    p0.label when (7 == p0.value)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).label — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
 
 guards::assertion_then_conditional(p0: &mut Counter, p1: bool)
   writes:
-    p0.label when (7 == Env(p0.value))
-    p0.value when (7 == Env(p0.value))
+    p0.label when (7 == p0.value)
+    p0.value when (7 == p0.value)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).label — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 guards::both_branches_write(p0: &mut Counter, p1: bool)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 guards::comparison_guard(p0: &mut Counter, p1: u64)
   writes:
-    p0.label when (Env(p0.value) < p1)
+    p0.label when (p0.value < p1)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).label — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 guards::early_return_guard(p0: &mut Counter, p1: bool)
   writes:
-    p0.value when (!(true == p1))
+    p0.value when (!p1)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 guards::guarded_write(p0: &mut Counter, p1: bool)
   writes:
-    p0.value when (true == p1)
+    p0.value when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 guards::mixed_writes(p0: &mut Counter, p1: bool)
   writes:
-    p0.label when (true == p1)
+    p0.label when p1
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).label — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 guards::nested_conditionals(p0: &mut Counter, p1: bool, p2: bool)
   writes:
-    p0.value when ((true == p1) && (true == p2))
+    p0.value when (p1 && p2)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 guards::sender_check_assert(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p0.value when (p1 == _)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 guards::sender_check_branch(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
   writes:
     p0.value when (p1 == _)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 guards::sender_check_early_return(p0: &mut Counter, p1: address, p2: &mut tx_context::TxContext)
   writes:
-    p0.value when (!(p1 != _))
+    p0.value when (p1 == _)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 guards::sender_check_plus_flag(p0: &mut Counter, p1: address, p2: bool, p3: &mut tx_context::TxContext)
   writes:
-    p0.value when ((true == p2) && (p1 == _))
+    p0.value when (p2 && (p1 == _))
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
+    Formal(3) — env: {Formal(3): Tracked}
 
 guards::unknown_bool
+  returns:
+    [0]: true
 
 guards::unknown_guard(p0: &mut Counter)
   writes:
     p0.value when <unknown>
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}

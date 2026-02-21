@@ -3,11 +3,31 @@ source: tests/write_set_tests.rs
 expression: output
 ---
 read_ref::consume_pair(p0: Pair)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).x — env: {Formal(0): Tracked}
+    Formal(0).y — env: {Formal(0): Tracked}
 
 read_ref::copy_field_then_consume(p0: &Pair)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).x — env: {Formal(0): Tracked}
 
 read_ref::copy_then_mutate(p0: &Pair)
+  returns:
+    [0]: Env(Formal(0)) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).x — env: {Formal(0): Tracked}
 
 read_ref::copy_whole_then_consume(p0: &Pair)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 read_ref::use_val(p0: u64)
+  returns:
+    [0]: Env(Formal(0)) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}

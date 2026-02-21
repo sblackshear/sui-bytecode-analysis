@@ -229,6 +229,7 @@ impl Trace {
                         tainted_path: path.cloned(),
                         sink_arg_paths: Vec::new(),
                         sink_arg_types: Vec::new(),
+                        source_description: None,
                     });
                 }
             }
@@ -295,14 +296,20 @@ pub struct TaintReport {
     /// Type descriptions for each argument at the sink call site.
     /// Populated by eager reporting; empty for deferred reports.
     pub sink_arg_types: Vec<String>,
+    /// Human-readable description of the source, derived from the tainted
+    /// access path and the function's parameter types (e.g., `"Voucher.amount"`).
+    /// Set by `enrich_source_descriptions` after analysis completes.
+    pub source_description: Option<String>,
 }
 
 impl fmt::Display for TaintReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let fallback = self.source.kind.to_string();
+        let source_str = self.source_description.as_deref().unwrap_or(&fallback);
         write!(
             f,
             "{} ~> {} at {}",
-            self.source.kind, self.sink.kind, self.sink.site
+            source_str, self.sink.kind, self.sink.site
         )
     }
 }

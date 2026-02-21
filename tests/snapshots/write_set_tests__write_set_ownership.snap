@@ -2,30 +2,53 @@
 source: tests/write_set_tests.rs
 expression: output
 ---
+ownership::conditional_ownership(p0: MyObj, p1: bool)
+  Immutable:
+    MyObj (from p0) when (!p1)
+  Shared:
+    MyObj (from p0) when p1
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}; sinks: [FreezeObject, ShareObject]
+    Formal(1) — env: {Formal(1): Tracked}
+
 ownership::create_and_share(p0: &mut tx_context::TxContext)
   writes:
     p0
   Shared:
     MyObj (created)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 ownership::do_freeze(p0: MyObj)
   Immutable:
     MyObj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}; sinks: [FreezeObject]
 
 ownership::do_public_transfer(p0: MyObj, p1: address)
   Owned:
     MyObj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
 
 ownership::do_share(p0: MyObj)
   Shared:
     MyObj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}; sinks: [ShareObject]
 
 ownership::do_transfer(p0: MyObj, p1: address)
   Owned:
     MyObj (from p0)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}; sinks: [TransferRecipient]
 
 ownership::pack_and_wrap_share(p0: &mut tx_context::TxContext)
   writes:
     p0
   Shared:
     Wrapper (created)
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}

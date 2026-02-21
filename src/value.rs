@@ -61,6 +61,19 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    pub fn negate(&self) -> Self {
+        match self {
+            CmpOp::Eq => CmpOp::Neq,
+            CmpOp::Neq => CmpOp::Eq,
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Ge => CmpOp::Lt,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+        }
+    }
+}
+
 /// A symbolic boolean expression produced by comparison and boolean operations.
 ///
 /// There is intentionally no `Unknown` variant here. When two different
@@ -119,6 +132,90 @@ impl BoolExp {
         }
     }
 
+    /// Partially evaluate a boolean expression, returning `True`, `False`,
+    /// or a simplified `Expr`. Applied bottom-up; see module docs for rules.
+    pub fn simplify(&self) -> Simplified {
+        match self {
+            BoolExp::Cmp(op, lhs, rhs) => {
+                // Boolean coercion unwrap: Cmp(Eq, true, BoolExp(inner)) → inner
+                if *op == CmpOp::Eq {
+                    if let Value::Constant(Constant::Bool(true)) = lhs.as_ref() {
+                        if let Value::BoolExp(inner) = rhs.as_ref() {
+                            return inner.simplify();
+                        }
+                    }
+                    if let Value::Constant(Constant::Bool(true)) = rhs.as_ref() {
+                        if let Value::BoolExp(inner) = lhs.as_ref() {
+                            return inner.simplify();
+                        }
+                    }
+                }
+                // Neq with true: Cmp(Neq, true, BoolExp(inner)) → Not(inner)
+                if *op == CmpOp::Neq {
+                    if let Value::Constant(Constant::Bool(true)) = lhs.as_ref() {
+                        if let Value::BoolExp(inner) = rhs.as_ref() {
+                            return BoolExp::not(inner.clone()).simplify();
+                        }
+                    }
+                    if let Value::Constant(Constant::Bool(true)) = rhs.as_ref() {
+                        if let Value::BoolExp(inner) = lhs.as_ref() {
+                            return BoolExp::not(inner.clone()).simplify();
+                        }
+                    }
+                }
+                // Constant folding
+                if let (Value::Constant(a), Value::Constant(b)) = (lhs.as_ref(), rhs.as_ref()) {
+                    if let Some(result) = eval_cmp(op, a, b) {
+                        return if result {
+                            Simplified::True
+                        } else {
+                            Simplified::False
+                        };
+                    }
+                }
+                Simplified::Expr(self.clone())
+            }
+            BoolExp::And(a, b) => {
+                let sa = a.simplify();
+                let sb = b.simplify();
+                match (sa, sb) {
+                    (Simplified::False, _) | (_, Simplified::False) => Simplified::False,
+                    (Simplified::True, other) | (other, Simplified::True) => other,
+                    (Simplified::Expr(ea), Simplified::Expr(eb)) => {
+                        if ea == eb {
+                            Simplified::Expr(ea)
+                        } else {
+                            Simplified::Expr(BoolExp::and(ea, eb))
+                        }
+                    }
+                }
+            }
+            BoolExp::Or(a, b) => {
+                let sa = a.simplify();
+                let sb = b.simplify();
+                match (sa, sb) {
+                    (Simplified::True, _) | (_, Simplified::True) => Simplified::True,
+                    (Simplified::False, other) | (other, Simplified::False) => other,
+                    (Simplified::Expr(ea), Simplified::Expr(eb)) => {
+                        if ea == eb {
+                            Simplified::Expr(ea)
+                        } else {
+                            Simplified::Expr(BoolExp::or(ea, eb))
+                        }
+                    }
+                }
+            }
+            BoolExp::Not(inner) => match inner.simplify() {
+                Simplified::True => Simplified::False,
+                Simplified::False => Simplified::True,
+                Simplified::Expr(BoolExp::Cmp(op, a, b)) => {
+                    BoolExp::cmp(op.negate(), *a, *b).simplify()
+                }
+                Simplified::Expr(other) => Simplified::Expr(BoolExp::not(other)),
+            },
+        }
+    }
+
     /// Recursively substitute formal parameters with actual argument values.
     pub fn substitute(&self, arg_values: &[Value]) -> BoolExp {
         match self {
@@ -130,6 +227,35 @@ impl BoolExp {
             BoolExp::And(a, b) => BoolExp::and(a.substitute(arg_values), b.substitute(arg_values)),
             BoolExp::Or(a, b) => BoolExp::or(a.substitute(arg_values), b.substitute(arg_values)),
             BoolExp::Not(e) => BoolExp::not(e.substitute(arg_values)),
+        }
+    }
+}
+
+/// Result of `BoolExp::simplify()`: a fully-evaluated boolean or a residual expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Simplified {
+    True,
+    False,
+    Expr(BoolExp),
+}
+
+/// Evaluate a comparison between two constants. Returns `None` for ordering
+/// comparisons across different constant types (e.g., Bool vs Num).
+fn eval_cmp(op: &CmpOp, a: &Constant, b: &Constant) -> Option<bool> {
+    match op {
+        CmpOp::Eq => Some(a == b),
+        CmpOp::Neq => Some(a != b),
+        _ => {
+            if std::mem::discriminant(a) != std::mem::discriminant(b) {
+                return None;
+            }
+            match op {
+                CmpOp::Lt => Some(a < b),
+                CmpOp::Le => Some(a <= b),
+                CmpOp::Gt => Some(a > b),
+                CmpOp::Ge => Some(a >= b),
+                _ => unreachable!(),
+            }
         }
     }
 }
@@ -1579,5 +1705,267 @@ mod tests {
             Value::Constant(Constant::Num(10)),
         ));
         assert_eq!(v1.join(&v2), JoinResult::Unchanged);
+    }
+
+    // ─── CmpOp::negate tests ──────────────────────────────────────────
+
+    #[test]
+    fn test_negate_round_trips() {
+        for op in &[
+            CmpOp::Eq,
+            CmpOp::Neq,
+            CmpOp::Lt,
+            CmpOp::Ge,
+            CmpOp::Le,
+            CmpOp::Gt,
+        ] {
+            assert_eq!(op.negate().negate(), *op);
+        }
+    }
+
+    #[test]
+    fn test_negate_specific() {
+        assert_eq!(CmpOp::Eq.negate(), CmpOp::Neq);
+        assert_eq!(CmpOp::Neq.negate(), CmpOp::Eq);
+        assert_eq!(CmpOp::Lt.negate(), CmpOp::Ge);
+        assert_eq!(CmpOp::Ge.negate(), CmpOp::Lt);
+        assert_eq!(CmpOp::Le.negate(), CmpOp::Gt);
+        assert_eq!(CmpOp::Gt.negate(), CmpOp::Le);
+    }
+
+    // ─── Simplify tests ───────────────────────────────────────────────
+
+    #[test]
+    fn test_simplify_constant_fold_eq_true() {
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(5)),
+        );
+        assert_eq!(b.simplify(), Simplified::True);
+    }
+
+    #[test]
+    fn test_simplify_constant_fold_eq_false() {
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        assert_eq!(b.simplify(), Simplified::False);
+    }
+
+    #[test]
+    fn test_simplify_constant_fold_lt_true() {
+        let b = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        assert_eq!(b.simplify(), Simplified::True);
+    }
+
+    #[test]
+    fn test_simplify_constant_fold_lt_false() {
+        let b = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Constant(Constant::Num(10)),
+            Value::Constant(Constant::Num(5)),
+        );
+        assert_eq!(b.simplify(), Simplified::False);
+    }
+
+    #[test]
+    fn test_simplify_bool_coercion_unwrap() {
+        use crate::access_path::{AccessPath, Root};
+        // Eq(true, BoolExp(inner)) → inner.simplify()
+        let inner = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Bool(true)),
+            Value::BoolExp(inner.clone()),
+        );
+        assert_eq!(b.simplify(), Simplified::Expr(inner));
+    }
+
+    #[test]
+    fn test_simplify_bool_coercion_unwrap_reversed() {
+        use crate::access_path::{AccessPath, Root};
+        // Eq(BoolExp(inner), true) → inner.simplify()
+        let inner = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::BoolExp(inner.clone()),
+            Value::Constant(Constant::Bool(true)),
+        );
+        assert_eq!(b.simplify(), Simplified::Expr(inner));
+    }
+
+    #[test]
+    fn test_simplify_bool_coercion_tautology() {
+        // Eq(true, true) → True (constant folding)
+        let b = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Bool(true)),
+            Value::Constant(Constant::Bool(true)),
+        );
+        assert_eq!(b.simplify(), Simplified::True);
+    }
+
+    #[test]
+    fn test_simplify_not_into_cmp() {
+        use crate::access_path::{AccessPath, Root};
+        // Not(Cmp(Neq, a, b)) → Cmp(Eq, a, b)
+        let inner = BoolExp::cmp(
+            CmpOp::Neq,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Unknown,
+        );
+        let b = BoolExp::not(inner);
+        let result = b.simplify();
+        let expected = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Unknown,
+        );
+        assert_eq!(result, Simplified::Expr(expected));
+    }
+
+    #[test]
+    fn test_simplify_and_true_x() {
+        use crate::access_path::{AccessPath, Root};
+        let x = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        // true_expr: Eq(5, 5) → True
+        let true_expr = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(5)),
+        );
+        let b = BoolExp::and(true_expr, x.clone());
+        assert_eq!(b.simplify(), Simplified::Expr(x));
+    }
+
+    #[test]
+    fn test_simplify_and_false_x() {
+        use crate::access_path::{AccessPath, Root};
+        let x = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        // false_expr: Eq(5, 10) → False
+        let false_expr = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::and(false_expr, x);
+        assert_eq!(b.simplify(), Simplified::False);
+    }
+
+    #[test]
+    fn test_simplify_or_true_x() {
+        use crate::access_path::{AccessPath, Root};
+        let x = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let true_expr = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(5)),
+        );
+        let b = BoolExp::or(true_expr, x);
+        assert_eq!(b.simplify(), Simplified::True);
+    }
+
+    #[test]
+    fn test_simplify_or_false_x() {
+        use crate::access_path::{AccessPath, Root};
+        let x = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let false_expr = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::or(false_expr, x.clone());
+        assert_eq!(b.simplify(), Simplified::Expr(x));
+    }
+
+    #[test]
+    fn test_simplify_not_true() {
+        // Not(Eq(5, 5)) → Not(True) → False
+        let inner = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(5)),
+        );
+        let b = BoolExp::not(inner);
+        assert_eq!(b.simplify(), Simplified::False);
+    }
+
+    #[test]
+    fn test_simplify_not_false() {
+        // Not(Eq(5, 10)) → Not(False) → True
+        let inner = BoolExp::cmp(
+            CmpOp::Eq,
+            Value::Constant(Constant::Num(5)),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::not(inner);
+        assert_eq!(b.simplify(), Simplified::True);
+    }
+
+    #[test]
+    fn test_simplify_idempotent_and() {
+        use crate::access_path::{AccessPath, Root};
+        let x = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::and(x.clone(), x.clone());
+        assert_eq!(b.simplify(), Simplified::Expr(x));
+    }
+
+    #[test]
+    fn test_simplify_idempotent_or() {
+        use crate::access_path::{AccessPath, Root};
+        let x = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        let b = BoolExp::or(x.clone(), x.clone());
+        assert_eq!(b.simplify(), Simplified::Expr(x));
+    }
+
+    #[test]
+    fn test_simplify_non_simplifiable() {
+        use crate::access_path::{AccessPath, Root};
+        // Cmp with non-constant operands doesn't simplify
+        let b = BoolExp::cmp(
+            CmpOp::Lt,
+            Value::Env(AccessPath::new_root(Root::formal(0))),
+            Value::Constant(Constant::Num(10)),
+        );
+        assert_eq!(b.simplify(), Simplified::Expr(b.clone()));
     }
 }

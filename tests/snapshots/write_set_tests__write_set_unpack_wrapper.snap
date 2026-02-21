@@ -1,0 +1,23 @@
+---
+source: tests/write_set_tests.rs
+expression: output
+---
+unpack_wrapper::unwrap_inner(p0: Wrapper)
+  returns:
+    [0]: Env(Formal(0).inner) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0).inner — env: {Formal(0): Tracked}
+    Formal(0).tag — env: {Formal(0): Tracked}
+
+unpack_wrapper::unwrap_tag(p0: Wrapper)
+  returns:
+    [0]: Env(Formal(0).tag) — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).id — env: {Formal(0): Tracked}
+    Formal(0).inner — env: {Formal(0): Tracked}
+    Formal(0).inner.id — env: {Formal(0): Tracked}
+    Formal(0).inner.value — env: {Formal(0): Tracked}
+    Formal(0).tag — env: {Formal(0): Tracked}

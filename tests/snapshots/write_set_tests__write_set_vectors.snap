@@ -5,36 +5,82 @@ expression: output
 vectors::mutate_element_field(p0: &mut vector<Point>, p1: u64)
   writes:
     p0[p1].x
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))] — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].x — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 vectors::mutate_field_via_ref(p0: &mut vector<Container>, p1: u64)
   writes:
     p0[p1].data.x
     p0[p1].data.y
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))] — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data.x — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data.y — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 vectors::mutate_multiple_fields(p0: &mut vector<Container>, p1: u64)
   writes:
     p0[p1].count
     p0[p1].data.x
     p0[p1].data.y
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))] — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].count — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data.x — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data.y — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 vectors::mutate_nested_field(p0: &mut vector<Container>, p1: u64)
   writes:
     p0[p1].data.x
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))] — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))].data.x — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 vectors::pop(p0: &mut vector<u64>)
   writes:
     p0[_]
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
 
 vectors::push(p0: &mut vector<u64>, p1: u64)
   writes:
     p0[_]
+  taint:
+    Formal(0) — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 vectors::read_element(p0: &vector<u64>, p1: u64)
+  returns:
+    [0]: _ — env: {Formal(0): Tracked}
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))] — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 vectors::set_element(p0: &mut vector<u64>, p1: u64, p2: u64)
   writes:
     p0[p1]
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0)[Env(Formal(1))] — env: {Formal(0): Tracked, Formal(2): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}
 
 vectors::swap_elems(p0: &mut vector<u64>, p1: u64, p2: u64)
   writes:
     p0[_]
+  taint:
+    Formal(0) — env: {Formal(0): Tracked, Formal(1): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
+    Formal(2) — env: {Formal(2): Tracked}

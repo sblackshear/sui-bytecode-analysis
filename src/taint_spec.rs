@@ -17,6 +17,24 @@ use move_stackless_bytecode_2::ast::Label;
 use move_symbol_pool::Symbol;
 
 // =============================================================================
+// Address formatting
+
+/// Truncate a full package address to a short prefix for display.
+///
+/// Short addresses like `0x0`, `0x1`, `0x2` are returned as-is.
+/// Longer addresses (>10 chars in hex literal form) are truncated to
+/// `0x` + first 4 hex digits (e.g., `0x2b71`).
+pub fn short_hex_literal(addr: &AccountAddress) -> String {
+    let hex = addr.to_hex_literal();
+    if hex.len() > 10 {
+        // "0x" prefix + first 4 hex digits
+        format!("{}…", &hex[..6])
+    } else {
+        hex
+    }
+}
+
+// =============================================================================
 // Call site identifier
 
 /// A specific call site within a function, used to identify where a source,
@@ -34,7 +52,7 @@ impl fmt::Display for CallSite {
         write!(
             f,
             "{}::{}::{}:B{}:{}",
-            self.module_id.address.to_hex_literal(),
+            short_hex_literal(&self.module_id.address),
             self.module_id.name.as_str(),
             self.func_name.as_str(),
             self.label,

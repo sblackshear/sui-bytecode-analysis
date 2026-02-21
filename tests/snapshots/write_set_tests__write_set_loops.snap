@@ -5,7 +5,14 @@ expression: output
 loops::fill_vector(p0: &mut vector<u64>, p1: u64)
   writes:
     p0[_]
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
 
 loops::increment_n_times(p0: &mut Counter, p1: u64)
   writes:
     p0.value
+  taint:
+    Formal(0) — env: {Formal(0): Tracked}
+    Formal(0).value — env: {Formal(0): Tracked}
+    Formal(1) — env: {Formal(1): Tracked}
