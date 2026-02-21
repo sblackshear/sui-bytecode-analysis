@@ -15,7 +15,7 @@ use move_symbol_pool::Symbol;
 
 use crate::access_path::{AccessPath, Offset, Root};
 use crate::dataflow::analyses::write_set::{FunctionSummary, Guard};
-use crate::taint_spec::SinkKind;
+use crate::taint_spec::{SinkKind, SourceKind};
 use crate::trace::TaintReport;
 use crate::value::{BoolExp, CmpOp, Constant, Simplified, Value};
 
@@ -439,6 +439,14 @@ fn format_with_detail(report: &TaintReport) -> Option<String> {
     }
 }
 
+/// Get the source label for a report: use `source_description` if set, else `source.kind`.
+fn source_label(report: &TaintReport) -> String {
+    report
+        .source_description
+        .clone()
+        .unwrap_or_else(|| report.source.kind.to_string())
+}
+
 /// Format: `<object> (<type>) transferred to <recipient> [source]`
 fn format_transfer_report(report: &TaintReport) -> Option<String> {
     // TransferRecipient: arg 0 = object, arg 1 = recipient
@@ -447,7 +455,9 @@ fn format_transfer_report(report: &TaintReport) -> Option<String> {
 
     Some(format!(
         "{} transferred to {} [{}]",
-        object_desc, recipient_desc, report.source.kind,
+        object_desc,
+        recipient_desc,
+        source_label(report),
     ))
 }
 
@@ -455,7 +465,12 @@ fn format_transfer_report(report: &TaintReport) -> Option<String> {
 fn format_freeze_share_report(report: &TaintReport, verb: &str) -> Option<String> {
     let object_desc = format_arg_description(report, 0);
 
-    Some(format!("{} {} [{}]", object_desc, verb, report.source.kind,))
+    Some(format!(
+        "{} {} [{}]",
+        object_desc,
+        verb,
+        source_label(report),
+    ))
 }
 
 /// Format: `<coin> (<type>) split with tainted amount <amount_path> [source]`
@@ -465,7 +480,9 @@ fn format_coin_split_report(report: &TaintReport) -> Option<String> {
 
     Some(format!(
         "{} split with tainted amount {} [{}]",
-        coin_desc, amount_desc, report.source.kind,
+        coin_desc,
+        amount_desc,
+        source_label(report),
     ))
 }
 
@@ -534,5 +551,70 @@ fn format_tainted_path_or_arg(report: &TaintReport, arg_idx: usize) -> String {
     match best_path {
         Some(path) => format_path_pretty(path),
         None => "?".to_string(),
+    }
+}
+
+// =============================================================================
+// Source description enrichment
+
+/// Compute a human-readable source description from a tainted access path
+/// and the function's parameter types.
+///
+/// For an `EntryInput` source with a `tainted_path` rooted at `Formal(i)`,
+/// this returns the type name of parameter `i` with any field offsets appended
+/// (e.g., `"Voucher.amount"`, `"u64"`, `"Balance<T0>"`).
+///
+/// Returns `None` for non-formal roots or if param types are unavailable.
+pub fn format_source_description(path: &AccessPath, param_types: &[String]) -> Option<String> {
+    let i = match path.root() {
+        Root::Formal(i) => *i,
+        _ => return None,
+    };
+    let raw_type = param_types.get(i)?;
+    // Strip reference prefixes to get the base type name
+    let base_type = raw_type
+        .strip_prefix("&mut ")
+        .or_else(|| raw_type.strip_prefix("&"))
+        .unwrap_or(raw_type);
+
+    let mut out = base_type.to_string();
+    for offset in path.offsets() {
+        format_offset_pretty(&mut out, offset);
+    }
+    Some(out)
+}
+
+/// Enrich `source_description` on all reports that have `EntryInput` sources.
+///
+/// Call this after analysis completes but before display, providing the
+/// function's parameter types (as returned by `resolve_params`).
+///
+/// Tries the `tainted_path` first, then falls back to `Formal`-rooted paths
+/// in `sink_arg_paths` (for eager reports where the tainted argument was
+/// aliased through a local).
+pub fn enrich_source_descriptions(reports: &mut [TaintReport], param_types: &[String]) {
+    for report in reports.iter_mut() {
+        if !matches!(report.source.kind, SourceKind::EntryInput) {
+            continue;
+        }
+        // Try tainted_path first (works when it's Formal-rooted)
+        if let Some(path) = &report.tainted_path {
+            if let Some(desc) = format_source_description(path, param_types) {
+                report.source_description = Some(desc);
+                continue;
+            }
+        }
+        // Fall back: search sink_arg_paths for a Formal-rooted path among
+        // the tainted argument indexes
+        let formal_path = report
+            .sink
+            .tainted_arg_indexes
+            .iter()
+            .filter_map(|&idx| report.sink_arg_paths.get(idx))
+            .flat_map(|paths| paths.iter())
+            .find(|p| p.root().is_formal());
+        if let Some(path) = formal_path {
+            report.source_description = format_source_description(path, param_types);
+        }
     }
 }

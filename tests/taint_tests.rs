@@ -175,7 +175,7 @@ fn test_taint_env_propagation() {
                 };
 
                 let is_entry = entry_functions.contains(func_name_str);
-                let summary = taint::analyze(
+                let mut summary = taint::analyze(
                     func,
                     num_params,
                     module_id.clone(),
@@ -183,6 +183,9 @@ fn test_taint_env_propagation() {
                     is_entry,
                     Some(&summaries),
                 );
+
+                // Enrich source descriptions with parameter type names
+                display::enrich_source_descriptions(&mut summary.reports, &param_types);
 
                 // Format for snapshot
                 let params: Vec<String> = param_types

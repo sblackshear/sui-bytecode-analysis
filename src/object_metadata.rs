@@ -18,6 +18,7 @@ use move_symbol_pool::Symbol;
 
 use crate::call_graph::CallGraph;
 use crate::entrypoints;
+use crate::taint_spec::short_hex_literal;
 
 // ── Data structures ─────────────────────────────────────────────────────────
 
@@ -33,7 +34,7 @@ impl std::fmt::Display for ObjectTypeId {
         write!(
             f,
             "{}::{}::{}",
-            self.module_id.address.to_hex_literal(),
+            short_hex_literal(&self.module_id.address),
             self.module_id.name.as_str(),
             self.type_name.as_str(),
         )

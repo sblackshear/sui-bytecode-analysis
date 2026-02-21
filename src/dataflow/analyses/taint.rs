@@ -594,6 +594,7 @@ impl TaintTransfer<'_> {
                                                 tainted_path: Some(ap.clone()),
                                                 sink_arg_paths: arg_paths.clone(),
                                                 sink_arg_types: arg_type_strs.clone(),
+                                                source_description: None,
                                             });
                                         }
                                     }

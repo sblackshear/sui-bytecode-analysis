@@ -20,6 +20,8 @@ use move_binary_format::file_format::AbilitySet;
 use move_binary_format::normalized as norm;
 use move_symbol_pool::Symbol;
 
+use crate::taint_spec::short_hex_literal;
+
 // ── Data structures ─────────────────────────────────────────────────────────
 
 /// Identifies a permission-bearing struct type (without generics).
@@ -34,7 +36,7 @@ impl std::fmt::Display for PermissionTypeId {
         write!(
             f,
             "{}::{}::{}",
-            self.module_id.address.to_hex_literal(),
+            short_hex_literal(&self.module_id.address),
             self.module_id.name.as_str(),
             self.type_name.as_str(),
         )

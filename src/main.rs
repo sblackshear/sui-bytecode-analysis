@@ -415,7 +415,7 @@ fn run_summarize_package(
 
     // ── Taint analysis ─────────────────────────────────────────────
     if taint {
-        let taint_summaries = if interprocedural {
+        let mut taint_summaries = if interprocedural {
             let call_graph = CallGraph::from_model(&model);
             taint::analyze_taint_interprocedural(
                 &stackless,
@@ -447,6 +447,15 @@ fn run_summarize_package(
             }
             taint_summaries
         };
+
+        // Enrich source descriptions with parameter type names
+        for ((module_id, func_name), summary) in taint_summaries.iter_mut() {
+            if let Some(cm) = find_compiled(&module_id.address, module_id.name.as_str()) {
+                let (param_types, _) =
+                    display::resolve_params(cm, func_name.as_str(), module_id.name.as_str());
+                display::enrich_source_descriptions(&mut summary.reports, &param_types);
+            }
+        }
 
         // Display taint reports
         let has_reports = taint_summaries.values().any(|s| !s.reports.is_empty());
