@@ -615,12 +615,7 @@ impl<'a> WriteSet<'a> {
             if let Trivial::Register(r) = arg {
                 let ty: &Type = &r.ty;
                 if is_mut_ref(ty) || (is_by_value(ty) && !void_call) {
-                    let aliases = state
-                        .base
-                        .reg_aliases
-                        .get(&r.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let aliases = resolve_trivial(&state.base, arg);
                     record_writes(&mut state.writes, &aliases, &state.guard_context);
                 }
             }
@@ -639,11 +634,10 @@ impl<'a> WriteSet<'a> {
         );
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
-            state
-                .base
-                .reg_aliases
-                .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
-            state.base.reg_values.insert(r.name, Value::Unknown);
+            state.base.reg_values.insert(
+                r.name,
+                Value::Ref(SetDomain::singleton(AccessPath::new_root(cr_root))),
+            );
         }
     }
 
@@ -675,18 +669,12 @@ impl<'a> WriteSet<'a> {
                 for arg in args {
                     if let Trivial::Register(r) = arg {
                         if is_mut_ref(&r.ty) {
-                            let aliases = state
-                                .base
-                                .reg_aliases
-                                .get(&r.name)
-                                .cloned()
-                                .unwrap_or_default();
+                            let aliases = resolve_trivial(&state.base, arg);
                             record_writes(&mut state.writes, &aliases, &state.guard_context);
                         }
                     }
                 }
-                // Return register: Pack root (freshly created at this call site)
-                // + FreshUID value.
+                // Return register: FreshUID value at this allocation site.
                 let loc = BytecodeLoc {
                     module_id: self.func_module.clone(),
                     func_name: self.func_name,
@@ -694,11 +682,6 @@ impl<'a> WriteSet<'a> {
                     instr_idx: idx,
                 };
                 if let Some(r) = lhs.first() {
-                    let pack_root = Root::pack(label, idx);
-                    state.base.reg_aliases.insert(
-                        r.name,
-                        SetDomain::singleton(AccessPath::new_root(pack_root)),
-                    );
                     state
                         .base
                         .reg_values
@@ -717,21 +700,7 @@ impl<'a> WriteSet<'a> {
                     .first()
                     .map(|a| resolve_value(&state.base, a))
                     .unwrap_or(Value::Unknown);
-                let aliases = args
-                    .first()
-                    .map(|a| resolve_trivial(&state.base, a))
-                    .unwrap_or_default();
                 if let Some(r) = lhs.first() {
-                    if aliases.is_empty() {
-                        // No aliases to propagate — use Pack root as fallback.
-                        let pack_root = Root::pack(label, idx);
-                        state.base.reg_aliases.insert(
-                            r.name,
-                            SetDomain::singleton(AccessPath::new_root(pack_root)),
-                        );
-                    } else {
-                        state.base.reg_aliases.insert(r.name, aliases);
-                    }
                     state.base.reg_values.insert(r.name, val);
                 }
             }
@@ -797,8 +766,10 @@ impl<'a> WriteSet<'a> {
                     // Alias return values to the dynamic child path
                     // (remove/remove_if_exists return the removed value).
                     if let Some(r) = lhs.first() {
-                        state.base.reg_aliases.insert(r.name, parent_dynamic);
-                        state.base.reg_values.insert(r.name, Value::Unknown);
+                        state
+                            .base
+                            .reg_values
+                            .insert(r.name, Value::Ref(parent_dynamic));
                     }
                 }
                 true
@@ -828,8 +799,10 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.base.reg_aliases.insert(r.name, parent_dynamic);
-                        state.base.reg_values.insert(r.name, Value::Unknown);
+                        state
+                            .base
+                            .reg_values
+                            .insert(r.name, Value::Ref(parent_dynamic));
                     }
                 }
                 true
@@ -880,8 +853,7 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.base.reg_aliases.insert(r.name, extended);
-                        state.base.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_values.insert(r.name, Value::Ref(extended));
                     }
                 }
                 true
@@ -911,8 +883,7 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.base.reg_aliases.insert(r.name, extended);
-                        state.base.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_values.insert(r.name, Value::Ref(extended));
                     }
                 }
                 true
@@ -947,8 +918,10 @@ impl<'a> WriteSet<'a> {
                     );
                     // Alias return to the option path (the old container).
                     if let Some(r) = lhs.first() {
-                        state.base.reg_aliases.insert(r.name, opt_aliases);
-                        state.base.reg_values.insert(r.name, Value::Unknown);
+                        state
+                            .base
+                            .reg_values
+                            .insert(r.name, Value::Ref(opt_aliases));
                     }
                 }
                 true
@@ -968,8 +941,7 @@ impl<'a> WriteSet<'a> {
                         })
                         .collect();
                     if let Some(r) = lhs.first() {
-                        state.base.reg_aliases.insert(r.name, extended);
-                        state.base.reg_values.insert(r.name, Value::Unknown);
+                        state.base.reg_values.insert(r.name, Value::Ref(extended));
                     }
                 }
                 true
@@ -1007,8 +979,8 @@ fn apply_summary(
     summary: &FunctionSummary,
     args: &[Trivial],
     lhs: &[Register],
-    label: Label,
-    idx: usize,
+    _label: Label,
+    _idx: usize,
 ) {
     // 1. Build actual mappings: alias sets and values for each argument.
     let arg_aliases: Vec<AliasSet> = args
@@ -1116,37 +1088,8 @@ fn apply_summary(
         if return_idx < summary.return_values.len() {
             let callee_ret = &summary.return_values[return_idx];
             let substituted = callee_ret.substitute(&arg_values);
-
-            // Derive alias set from the substituted value.
-            match &substituted {
-                Value::Env(path) => {
-                    // The Env carries the formal-rooted identity in the caller's
-                    // frame. Use it as the alias set.
-                    state
-                        .base
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(path.clone()));
-                    state.base.reg_values.insert(r.name, substituted);
-                }
-                _ => {
-                    // Non-Env return (Record, Constant, FreshUID, Unknown):
-                    // assign a fresh Pack root at this call site to maintain
-                    // tracking of newly created objects through the caller.
-                    let pack_root = Root::pack(label, idx);
-                    state.base.reg_aliases.insert(
-                        r.name,
-                        SetDomain::singleton(AccessPath::new_root(pack_root)),
-                    );
-                    state.base.reg_values.insert(r.name, substituted);
-                }
-            }
+            state.base.reg_values.insert(r.name, substituted);
         } else {
-            // No return value info — assign a fresh Pack root (conservative).
-            let pack_root = Root::pack(label, idx);
-            state.base.reg_aliases.insert(
-                r.name,
-                SetDomain::singleton(AccessPath::new_root(pack_root)),
-            );
             state.base.reg_values.insert(r.name, Value::Unknown);
         }
     }
@@ -1774,8 +1717,9 @@ mod tests {
     #[test]
     fn test_initial_state() {
         let state = initial_state(3);
-        assert_eq!(state.base.local_aliases.len(), 3);
-        let a0 = state.base.local_aliases.get(&0).unwrap();
+        assert_eq!(state.base.local_values.len(), 3);
+        let v0 = state.base.local_values.get(&0).unwrap();
+        let a0 = v0.ref_aliases();
         assert!(a0.contains(&AccessPath::new_root(Root::formal(0))));
     }
 
@@ -3076,62 +3020,58 @@ mod tests {
     #[test]
     fn test_apply_summary_identity_function() {
         // Callee: fun id(x: T): T { x }
-        // return_values = [Env(Formal(0))]
+        // In the Ref representation, callee returns Ref({Formal(0)})
         let summary = make_summary(
             AccessPathTrie::new(),
             BTreeMap::new(),
-            vec![Value::Env(AccessPath::new_root(Root::formal(0)))],
+            vec![Value::Ref(SetDomain::singleton(AccessPath::new_root(
+                Root::formal(0),
+            )))],
         );
 
         let mut state = initial_state(2);
         // Load arg from local 1 (Formal(1))
-        state.base.reg_aliases.insert(
+        state.base.reg_values.insert(
             10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(1)))),
         );
-        state
-            .base
-            .reg_values
-            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
         let args = vec![trivial_reg(10)];
         let lhs = vec![make_reg(20)];
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
-        // Return register should alias Formal(1)
-        let aliases = state.base.reg_aliases.get(&20).unwrap();
+        // Return register should be Ref({Formal(1)}) (substituted)
+        let val = state.base.reg_values.get(&20).unwrap();
+        let aliases = val.ref_aliases();
         assert!(aliases.contains(&AccessPath::new_root(Root::formal(1))));
     }
 
     #[test]
     fn test_apply_summary_field_accessor() {
         // Callee: fun get_value(x: &Obj): u64 { x.value }
-        // return_values = [Env(Formal(0).value)]
+        // return_values = [Ref({Formal(0).value})]
         let ret_path = AccessPath::new(Root::formal(0), vec![Offset::field(sym("value"))]);
         let summary = make_summary(
             AccessPathTrie::new(),
             BTreeMap::new(),
-            vec![Value::Env(ret_path)],
+            vec![Value::Ref(SetDomain::singleton(ret_path))],
         );
 
         let mut state = initial_state(2);
-        // Arg aliases Formal(1)
-        state.base.reg_aliases.insert(
+        // Arg aliases Formal(1) — use Ref
+        state.base.reg_values.insert(
             10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(1)))),
         );
-        state
-            .base
-            .reg_values
-            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
         let args = vec![trivial_reg(10)];
         let lhs = vec![make_reg(20)];
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
-        // Return register should alias Formal(1).value
+        // Return value should be Ref({Formal(1).value}) after substitution
         let expected = AccessPath::new(Root::formal(1), vec![Offset::field(sym("value"))]);
-        let aliases = state.base.reg_aliases.get(&20).unwrap();
+        let val = state.base.reg_values.get(&20).unwrap();
+        let aliases = val.ref_aliases();
         assert!(aliases.contains(&expected));
     }
 
@@ -3146,15 +3086,11 @@ mod tests {
         let summary = make_summary(writes, BTreeMap::new(), vec![]);
 
         let mut state = initial_state(2);
-        // Arg aliases Formal(1)
-        state.base.reg_aliases.insert(
+        // Arg aliases Formal(1) — use Ref
+        state.base.reg_values.insert(
             10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(1)))),
         );
-        state
-            .base
-            .reg_values
-            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
         let args = vec![trivial_mut_ref_reg(10)];
         let lhs: Vec<Register> = vec![];
@@ -3182,14 +3118,10 @@ mod tests {
         let summary = make_summary(AccessPathTrie::new(), ownership_flows, vec![]);
 
         let mut state = initial_state(2);
-        state.base.reg_aliases.insert(
+        state.base.reg_values.insert(
             10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(1)))),
         );
-        state
-            .base
-            .reg_values
-            .insert(10, Value::Env(AccessPath::new_root(Root::formal(1))));
 
         let args = vec![trivial_reg(10)];
         let lhs: Vec<Register> = vec![];
@@ -3244,12 +3176,7 @@ mod tests {
         let lhs = vec![make_reg(20)];
         apply_summary(&mut state, &summary, &args, &lhs, 5, 3);
 
-        // Return register should get a Pack root (not Env)
-        let aliases = state.base.reg_aliases.get(&20).unwrap();
-        let pack_root = Root::pack(5, 3);
-        assert!(aliases.contains(&AccessPath::new_root(pack_root)));
-
-        // Value should be the Record
+        // Value should be the Record (non-Env return)
         let val = state.base.reg_values.get(&20).unwrap();
         assert!(matches!(val, Value::Record(_)));
     }
@@ -3257,44 +3184,36 @@ mod tests {
     #[test]
     fn test_apply_summary_multi_return() {
         // Callee: fun f(a, b): (T, U) { (a, b) }
-        // return_values = [Env(Formal(0)), Env(Formal(1))]
+        // return_values = [Ref({Formal(0)}), Ref({Formal(1)})]
         let summary = make_summary(
             AccessPathTrie::new(),
             BTreeMap::new(),
             vec![
-                Value::Env(AccessPath::new_root(Root::formal(0))),
-                Value::Env(AccessPath::new_root(Root::formal(1))),
+                Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(0)))),
+                Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(1)))),
             ],
         );
 
         let mut state = initial_state(2);
-        state.base.reg_aliases.insert(
+        state.base.reg_values.insert(
             10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(0)))),
         );
-        state.base.reg_aliases.insert(
+        state.base.reg_values.insert(
             11,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(1))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(1)))),
         );
-        state
-            .base
-            .reg_values
-            .insert(10, Value::Env(AccessPath::new_root(Root::formal(0))));
-        state
-            .base
-            .reg_values
-            .insert(11, Value::Env(AccessPath::new_root(Root::formal(1))));
 
         let args = vec![trivial_reg(10), trivial_reg(11)];
         let lhs = vec![make_reg(20), make_reg(21)];
         apply_summary(&mut state, &summary, &args, &lhs, 0, 0);
 
-        // Return register 0 should alias Formal(0)
-        let aliases0 = state.base.reg_aliases.get(&20).unwrap();
+        // Return register 0 should be Ref({Formal(0)}) (substituted)
+        let aliases0 = state.base.reg_values.get(&20).unwrap().ref_aliases();
         assert!(aliases0.contains(&AccessPath::new_root(Root::formal(0))));
 
-        // Return register 1 should alias Formal(1)
-        let aliases1 = state.base.reg_aliases.get(&21).unwrap();
+        // Return register 1 should be Ref({Formal(1)}) (substituted)
+        let aliases1 = state.base.reg_values.get(&21).unwrap().ref_aliases();
         assert!(aliases1.contains(&AccessPath::new_root(Root::formal(1))));
     }
 
@@ -3309,7 +3228,6 @@ mod tests {
         );
 
         let mut state = initial_state(1);
-        state.base.reg_aliases.insert(10, AliasSet::default());
         state
             .base
             .reg_values
@@ -3339,10 +3257,6 @@ mod tests {
         );
 
         let mut state = initial_state(1);
-        state.base.reg_aliases.insert(
-            10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
-        );
         state
             .base
             .reg_values
@@ -3397,16 +3311,11 @@ mod tests {
 
         let mut state = initial_state(2);
         // Arg 0 aliases Formal(0)
-        state.base.reg_aliases.insert(
+        state.base.reg_values.insert(
             10,
-            SetDomain::singleton(AccessPath::new_root(Root::formal(0))),
+            Value::Ref(SetDomain::singleton(AccessPath::new_root(Root::formal(0)))),
         );
-        state
-            .base
-            .reg_values
-            .insert(10, Value::Env(AccessPath::new_root(Root::formal(0))));
         // Arg 1 is a constant key
-        state.base.reg_aliases.insert(11, AliasSet::default());
         state
             .base
             .reg_values

@@ -81,6 +81,10 @@ fn format_value_pretty(value: &Value) -> String {
             }
         }
         Value::BoolExp(b) => format_bool_exp_pretty(b),
+        Value::Ref(aliases) => {
+            let paths: Vec<String> = aliases.iter().map(|ap| format_path_pretty(ap)).collect();
+            format!("Ref({})", paths.join(", "))
+        }
         Value::Unknown => "_".to_string(),
     }
 }

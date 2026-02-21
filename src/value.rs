@@ -14,7 +14,7 @@
 //! offset (e.g. `v[2]` instead of `v[_]`) and enable strong updates.
 
 use crate::access_path::{AccessPath, Root};
-use crate::dataflow::domains::{AbstractDomain, JoinResult};
+use crate::dataflow::domains::{AbstractDomain, JoinResult, SetDomain};
 use move_binary_format::normalized;
 use move_core_types::account_address::AccountAddress;
 use move_core_types::runtime_value::MoveValue;
@@ -158,8 +158,11 @@ impl fmt::Display for BoolExp {
     }
 }
 
+/// A set of access paths that a reference may point to.
+pub type AliasSet = SetDomain<AccessPath>;
+
 /// Abstract value: a known constant, an environment-captured value, a fresh
-/// UID, a record of field values, a boolean expression, or unknown.
+/// UID, a record of field values, a boolean expression, a reference, or unknown.
 ///
 /// `Env(AccessPath)` represents "the value at this access path as it existed at
 /// function entry." This is deterministic per call — if a parameter is used as
@@ -179,6 +182,12 @@ impl fmt::Display for BoolExp {
 ///
 /// `BoolExp(BoolExp)` represents a symbolic boolean expression produced by
 /// comparison or boolean operations (e.g., `x == 5`, `a && b`).
+///
+/// `Ref(AliasSet)` represents a reference value — the set of formal-rooted
+/// access paths that this reference may point to. This unifies alias tracking
+/// with value tracking: instead of maintaining separate alias maps, reference
+/// information is carried directly in the value domain. The join of two `Ref`
+/// values is the set union of their alias sets, preserving full precision.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Constant(Constant),
@@ -186,6 +195,7 @@ pub enum Value {
     FreshUID(BytecodeLoc),
     Record(BTreeMap<Symbol, Value>),
     BoolExp(BoolExp),
+    Ref(AliasSet),
     Unknown,
 }
 
@@ -280,6 +290,20 @@ impl Value {
     /// Return `true` if this value is a record.
     pub fn is_record(&self) -> bool {
         matches!(self, Value::Record(_))
+    }
+
+    /// Return `true` if this value is a reference.
+    pub fn is_ref(&self) -> bool {
+        matches!(self, Value::Ref(_))
+    }
+
+    /// Extract the alias set from a `Ref` value, or return an empty set for
+    /// non-reference values.
+    pub fn ref_aliases(&self) -> AliasSet {
+        match self {
+            Value::Ref(aliases) => aliases.clone(),
+            _ => AliasSet::default(),
+        }
     }
 
     /// Create an empty record.
@@ -394,6 +418,49 @@ impl Value {
                 Value::Record(result)
             }
             Value::BoolExp(b) => Value::BoolExp(b.substitute(arg_values)),
+            Value::Ref(aliases) => {
+                let substituted: AliasSet = aliases
+                    .iter()
+                    .filter_map(|ap| {
+                        if let Root::Formal(i) = ap.root() {
+                            let idx = *i;
+                            if idx < arg_values.len() {
+                                if let Value::Ref(caller_aliases) = &arg_values[idx] {
+                                    // Map each caller alias through the callee offsets
+                                    return Some(
+                                        caller_aliases
+                                            .iter()
+                                            .map(|caller_ap| {
+                                                let mut new_ap = caller_ap.clone();
+                                                for offset in ap.offsets() {
+                                                    new_ap.add_offset(offset.clone());
+                                                }
+                                                new_ap
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    );
+                                } else if let Value::Env(arg_path) = &arg_values[idx] {
+                                    // Env value used as a reference target
+                                    let mut new_ap = arg_path.clone();
+                                    for offset in ap.offsets() {
+                                        new_ap.add_offset(offset.clone());
+                                    }
+                                    return Some(vec![new_ap]);
+                                }
+                            }
+                            None
+                        } else {
+                            Some(vec![ap.clone()])
+                        }
+                    })
+                    .flatten()
+                    .collect();
+                if substituted.is_empty() {
+                    Value::Unknown
+                } else {
+                    Value::Ref(substituted)
+                }
+            }
             Value::Constant(_) | Value::FreshUID(_) | Value::Unknown => self.clone(),
         }
     }
@@ -423,6 +490,14 @@ impl AbstractDomain for Value {
             (Value::FreshUID(a), Value::FreshUID(b)) if a == b => JoinResult::Unchanged,
             // Same boolean expression — no change.
             (Value::BoolExp(a), Value::BoolExp(b)) if a == b => JoinResult::Unchanged,
+            // Ref ⊔ Ref: set union (preserves all possible targets).
+            (Value::Ref(_), Value::Ref(other_set)) => {
+                let other_set = other_set.clone();
+                match self {
+                    Value::Ref(my_set) => my_set.join(&other_set),
+                    _ => unreachable!(),
+                }
+            }
             // Record ⊔ Record: keep only fields with matching values.
             // Fields with different values are dropped (not widened to Unknown,
             // which would violate the Record invariant).
@@ -496,6 +571,18 @@ impl fmt::Display for Value {
                 f.write_str("}")
             }
             Value::BoolExp(b) => write!(f, "{}", b),
+            Value::Ref(aliases) => {
+                f.write_str("Ref(")?;
+                let mut first = true;
+                for ap in aliases.iter() {
+                    if !first {
+                        f.write_str(", ")?;
+                    }
+                    first = false;
+                    write!(f, "{}", ap)?;
+                }
+                f.write_str(")")
+            }
             Value::Unknown => f.write_str("_"),
         }
     }

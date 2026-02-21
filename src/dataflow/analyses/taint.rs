@@ -29,7 +29,7 @@ use crate::dataflow::analyses::base_state::{
     AliasSet, BaseState, base_assign_constant, base_assign_local, base_assign_primitive,
     base_assign_trivial, base_drop, base_field_borrow, base_freeze_ref, base_fresh_results,
     base_pack, base_read_ref, base_store_loc, base_unpack, base_unpack_variant, base_vec_borrow,
-    initial_base_state, is_mut_ref, resolve_trivial, resolve_value,
+    initial_base_state, is_mut_ref, resolve_local_aliases, resolve_trivial, resolve_value,
 };
 use crate::dataflow::analysis::{StateMap, TransferFunctions};
 use crate::dataflow::domains::{AbstractDomain, JoinResult, SetDomain};
@@ -167,15 +167,13 @@ impl TransferFunctions for TaintTransfer<'_> {
                 // Update base state
                 base_store_loc(&mut state.base, *loc, value);
                 // Propagate taint: src aliases → new local aliases
-                let dst_aliases = state
-                    .base
-                    .local_aliases
-                    .get(loc)
-                    .cloned()
-                    .unwrap_or_default();
+                let dst_aliases = resolve_local_aliases(&state.base, loc);
                 if dst_aliases.is_empty() && !src_aliases.is_empty() {
                     // Value-type store broke aliases; restore for taint tracking
-                    state.base.local_aliases.insert(*loc, src_aliases.clone());
+                    state
+                        .base
+                        .local_values
+                        .insert(*loc, Value::Ref(src_aliases.clone()));
                     propagate_taint(&mut state.taint, &src_aliases, &src_aliases);
                 } else {
                     propagate_taint(&mut state.taint, &src_aliases, &dst_aliases);
@@ -185,12 +183,7 @@ impl TransferFunctions for TaintTransfer<'_> {
             Instruction::AssignReg { lhs, rhs } => {
                 match rhs {
                     RValue::Local { op, arg } => {
-                        let src_aliases = state
-                            .base
-                            .local_aliases
-                            .get(arg)
-                            .cloned()
-                            .unwrap_or_default();
+                        let src_aliases = resolve_local_aliases(&state.base, arg);
                         base_assign_local(&mut state.base, lhs, op, *arg);
                         if let Some(r) = lhs.first() {
                             propagate_taint_to_reg(state, r.name, &src_aliases);
@@ -258,9 +251,9 @@ impl TaintTransfer<'_> {
                 if let Some(r) = lhs.first() {
                     let dst_aliases = state
                         .base
-                        .reg_aliases
+                        .reg_values
                         .get(&r.name)
-                        .cloned()
+                        .map(|v| v.ref_aliases())
                         .unwrap_or_default();
                     // Field borrow: taint on base propagates to base.field
                     propagate_taint_with_extension(&mut state.taint, &src_aliases, &dst_aliases);
@@ -312,9 +305,9 @@ impl TaintTransfer<'_> {
                 if let Some(r) = lhs.first() {
                     let dst_aliases = state
                         .base
-                        .reg_aliases
+                        .reg_values
                         .get(&r.name)
-                        .cloned()
+                        .map(|v| v.ref_aliases())
                         .unwrap_or_default();
                     propagate_taint_with_extension(&mut state.taint, &src_aliases, &dst_aliases);
                 }
@@ -344,9 +337,9 @@ impl TaintTransfer<'_> {
                 if let Some(r) = lhs.first() {
                     let dst_aliases = state
                         .base
-                        .reg_aliases
+                        .reg_values
                         .get(&r.name)
-                        .cloned()
+                        .map(|v| v.ref_aliases())
                         .unwrap_or_default();
                     for src in &arg_alias_sets {
                         propagate_taint(&mut state.taint, src, &dst_aliases);
@@ -366,9 +359,9 @@ impl TaintTransfer<'_> {
                 if let Some(r) = lhs.first() {
                     let dst_aliases = state
                         .base
-                        .reg_aliases
+                        .reg_values
                         .get(&r.name)
-                        .cloned()
+                        .map(|v| v.ref_aliases())
                         .unwrap_or_default();
                     for src in &arg_alias_sets {
                         propagate_taint(&mut state.taint, src, &dst_aliases);
@@ -448,9 +441,9 @@ impl TaintTransfer<'_> {
                             self.handle_source_call_base(state, lhs, target, args, label, idx);
                             let dst_aliases = state
                                 .base
-                                .reg_aliases
+                                .reg_values
                                 .get(&r.name)
-                                .cloned()
+                                .map(|v| v.ref_aliases())
                                 .unwrap_or_default();
                             for ap in dst_aliases.iter() {
                                 state.taint.update_access_path(
@@ -467,9 +460,9 @@ impl TaintTransfer<'_> {
                         for r in lhs {
                             let dst_aliases = state
                                 .base
-                                .reg_aliases
+                                .reg_values
                                 .get(&r.name)
-                                .cloned()
+                                .map(|v| v.ref_aliases())
                                 .unwrap_or_default();
                             for ap in dst_aliases.iter() {
                                 state.taint.update_access_path(
@@ -579,9 +572,9 @@ impl TaintTransfer<'_> {
                     if other_tainted {
                         let arg_aliases = state
                             .base
-                            .reg_aliases
+                            .reg_values
                             .get(&r.name)
-                            .cloned()
+                            .map(|v| v.ref_aliases())
                             .unwrap_or_default();
                         for ap in arg_aliases.iter() {
                             // Create env trace for the tainted path
@@ -646,8 +639,10 @@ impl TaintTransfer<'_> {
                             })
                             .collect();
                         if let Some(r) = lhs.first() {
-                            state.base.reg_aliases.insert(r.name, parent_dynamic);
-                            state.base.reg_values.insert(r.name, Value::Unknown);
+                            state
+                                .base
+                                .reg_values
+                                .insert(r.name, Value::Ref(parent_dynamic));
                         }
                     }
                     return;
@@ -672,11 +667,10 @@ impl TaintTransfer<'_> {
         // Assign fresh CallReturn roots to each return register
         for (return_idx, r) in lhs.iter().enumerate() {
             let cr_root = Root::call_return(label, idx, return_idx);
-            state
-                .base
-                .reg_aliases
-                .insert(r.name, SetDomain::singleton(AccessPath::new_root(cr_root)));
-            state.base.reg_values.insert(r.name, Value::Unknown);
+            state.base.reg_values.insert(
+                r.name,
+                Value::Ref(SetDomain::singleton(AccessPath::new_root(cr_root))),
+            );
         }
     }
 }
@@ -706,8 +700,8 @@ fn apply_taint_summary(
     summary: &TaintSummary,
     args: &[Trivial],
     lhs: &[Register],
-    label: Label,
-    idx: usize,
+    _label: Label,
+    _idx: usize,
 ) {
     let arg_aliases: Vec<AliasSet> = args
         .iter()
@@ -793,32 +787,8 @@ fn apply_taint_summary(
         if return_idx < summary.return_values.len() {
             let callee_ret = &summary.return_values[return_idx];
             let substituted = callee_ret.substitute(&arg_values);
-
-            match &substituted {
-                Value::Env(path) => {
-                    let path = path.clone();
-                    state
-                        .base
-                        .reg_aliases
-                        .insert(r.name, SetDomain::singleton(path.clone()));
-                    state.base.reg_values.insert(r.name, substituted);
-                    // Taint at the aliased path is already there from step 1
-                }
-                _ => {
-                    let pack_root = Root::pack(label, idx);
-                    state.base.reg_aliases.insert(
-                        r.name,
-                        SetDomain::singleton(AccessPath::new_root(pack_root)),
-                    );
-                    state.base.reg_values.insert(r.name, substituted);
-                }
-            }
+            state.base.reg_values.insert(r.name, substituted);
         } else {
-            let pack_root = Root::pack(label, idx);
-            state.base.reg_aliases.insert(
-                r.name,
-                SetDomain::singleton(AccessPath::new_root(pack_root)),
-            );
             state.base.reg_values.insert(r.name, Value::Unknown);
         }
     }
@@ -880,13 +850,16 @@ fn propagate_taint_with_extension(
 fn propagate_taint_to_reg(state: &mut TaintState, reg: RegId, src_aliases: &AliasSet) {
     let dst_aliases = state
         .base
-        .reg_aliases
+        .reg_values
         .get(&reg)
-        .cloned()
+        .map(|v| v.ref_aliases())
         .unwrap_or_default();
     if dst_aliases.is_empty() && !src_aliases.is_empty() {
         // Value-type operation broke aliases; restore for taint tracking
-        state.base.reg_aliases.insert(reg, src_aliases.clone());
+        state
+            .base
+            .reg_values
+            .insert(reg, Value::Ref(src_aliases.clone()));
         propagate_taint(&mut state.taint, src_aliases, src_aliases);
     } else {
         propagate_taint(&mut state.taint, src_aliases, &dst_aliases);
