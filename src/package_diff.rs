@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use move_binary_format::file_format::{Bytecode, CompiledModule};
+use move_core_types::account_address::AccountAddress;
 use move_model_2::{
     compiled_model,
     source_kind::{SourceKind, WithoutSource},
@@ -72,6 +73,11 @@ pub fn diff_packages(
     let before_decompiled = decompile_model(before_model)?;
     let after_decompiled = decompile_model(after_model)?;
 
+    // Extract user package addresses so we look up the right package in the
+    // decompiled output (framework modules may share module names).
+    let before_addr = package_address(before_modules);
+    let after_addr = package_address(after_modules);
+
     let mut module_diffs = BTreeMap::new();
     for module_name in shared {
         let bi = &before_index.modules[module_name];
@@ -136,9 +142,14 @@ pub fn diff_packages(
             if after_compiled.is_some_and(|m| is_abort_only(m, func_name)) {
                 functions_disabled.push(func_name.to_string());
             } else {
-                let before_text =
-                    render_single_function(&before_decompiled, module_name, func_name);
-                let after_text = render_single_function(&after_decompiled, module_name, func_name);
+                let before_text = render_single_function(
+                    &before_decompiled,
+                    before_addr,
+                    module_name,
+                    func_name,
+                )?;
+                let after_text =
+                    render_single_function(&after_decompiled, after_addr, module_name, func_name)?;
                 functions_changed.push(FunctionChanged {
                     name: func_name.to_string(),
                     before_text,
@@ -255,6 +266,17 @@ fn is_abort_only(module: &CompiledModule, func_name: &str) -> bool {
     true
 }
 
+/// Extract the self-address shared by all modules in a package.
+fn package_address(modules: &[CompiledModule]) -> AccountAddress {
+    let addr = *modules[0].address_identifier_at(modules[0].self_handle().address);
+    debug_assert!(
+        modules
+            .iter()
+            .all(|m| { *m.address_identifier_at(m.self_handle().address) == addr })
+    );
+    addr
+}
+
 fn build_model(modules: &[CompiledModule]) -> compiled_model::Model {
     crate::dependency::build_model(modules)
 }
@@ -297,53 +319,60 @@ fn check_function_changed(
 /// Render a single function from the decompiled output.
 fn render_single_function<S: SourceKind>(
     decompiled: &move_decompiler::ast::Decompiled<S>,
+    pkg_addr: AccountAddress,
     module_name: &str,
     func_name: &str,
-) -> String {
+) -> Result<String> {
     let mod_sym = Symbol::from(module_name);
     let func_sym = Symbol::from(func_name);
 
-    // Find the AST module and the corresponding model module.
-    let Some(pkg) = decompiled.packages.first() else {
-        return format!("// could not decompile {module_name}::{func_name}");
-    };
-    let Some(ast_mod) = pkg.modules.get(&mod_sym) else {
-        return format!("// module {module_name} not found in decompiled output");
-    };
-    let Some(ast_func) = ast_mod.functions.get(&func_sym) else {
-        return format!("// function {func_name} not found in decompiled output");
-    };
+    // Find the package by address (framework modules may share module names).
+    let pkg = decompiled
+        .packages
+        .iter()
+        .find(|p| p.address == pkg_addr)
+        .with_context(|| format!("package {pkg_addr} not found in decompiled output"))?;
+
+    let ast_mod = pkg.modules.get(&mod_sym).with_context(|| {
+        format!("module `{module_name}` not found in decompiled output for package {pkg_addr}")
+    })?;
+
+    let ast_func = ast_mod.functions.get(&func_sym).with_context(|| {
+        let available: Vec<_> = ast_mod.functions.keys().map(|k| k.as_str()).collect();
+        format!(
+            "function `{module_name}::{func_name}` not found in decompiled output \
+             (available: {available:?})"
+        )
+    })?;
 
     // Build a synthetic single-function AST module.
     let mut single_fn_mod = ast_mod.clone();
     single_fn_mod.functions = BTreeMap::from([(func_sym, ast_func.clone())]);
 
     // Find the model package and module for signature information.
-    let Some(model_pkg) = decompiled.model.maybe_package(&pkg.address) else {
-        return format!("// package not found in model");
-    };
-    let Some(model_mod) = model_pkg.maybe_module(mod_sym) else {
-        return format!("// module {module_name} not found in model");
-    };
+    let model_pkg = decompiled
+        .model
+        .maybe_package(&pkg.address)
+        .with_context(|| format!("package {} not found in model", pkg.address))?;
+    let model_mod = model_pkg
+        .maybe_module(mod_sym)
+        .with_context(|| format!("module `{module_name}` not found in model"))?;
 
     let pkg_name = pkg
         .name
         .map(|s| s.as_str().to_owned())
         .unwrap_or_else(|| format!("{}", pkg.address));
 
-    match move_decompiler::pretty_printer::module(
+    let doc = move_decompiler::pretty_printer::module(
         &decompiled.model,
         &pkg_name,
         model_mod,
         &single_fn_mod,
-    ) {
-        Ok(doc) => {
-            let full = doc.render(100);
-            // Extract just the function body after the "// -- functions --" marker.
-            extract_function_section(&full)
-        }
-        Err(e) => format!("// decompilation error: {e}"),
-    }
+    )
+    .with_context(|| format!("decompilation error for `{module_name}::{func_name}`"))?;
+
+    let full = doc.render(100);
+    Ok(extract_function_section(&full))
 }
 
 /// Extract the text after the `// -- functions --` marker from decompiled output.
