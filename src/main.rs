@@ -12,8 +12,8 @@ use sui_bytecode_analysis::{
     call_graph::{CallGraph, FunctionId},
     corpus,
     dataflow::analyses::{taint, write_set},
-    dependency, display, entrypoints, graphql, native_models, object_metadata, package_diff,
-    permission_objects,
+    dependency, display, entrypoints, native_models, object_metadata, package_diff,
+    permission_objects, sui_rpc,
 };
 use sui_types::base_types::ObjectID;
 
@@ -137,12 +137,12 @@ enum CliNetwork {
     Devnet,
 }
 
-impl From<CliNetwork> for graphql::SuiNetwork {
+impl From<CliNetwork> for sui_rpc::SuiNetwork {
     fn from(value: CliNetwork) -> Self {
         match value {
-            CliNetwork::Mainnet => graphql::SuiNetwork::Mainnet,
-            CliNetwork::Testnet => graphql::SuiNetwork::Testnet,
-            CliNetwork::Devnet => graphql::SuiNetwork::Devnet,
+            CliNetwork::Mainnet => sui_rpc::SuiNetwork::Mainnet,
+            CliNetwork::Testnet => sui_rpc::SuiNetwork::Testnet,
+            CliNetwork::Devnet => sui_rpc::SuiNetwork::Devnet,
         }
     }
 }
@@ -197,7 +197,10 @@ fn run_summarize_package(
     };
 
     let modules = if let Some((root, ds)) = corpus_config {
-        // Resolve transitive dependencies via the corpus.
+        // Resolve transitive dependencies via the corpus, but always use the
+        // user-specified path for the target package modules. The corpus may
+        // contain a different version (e.g. the original publication) whose
+        // bytecode address matches but lacks functions added in upgrades.
         let corpus = corpus::Corpus::new(root, &ds);
         let pkg_modules = corpus::load_modules(&bytecode_dir)?;
         if pkg_modules.is_empty() {
@@ -205,7 +208,19 @@ fn run_summarize_package(
         }
         let self_addr = *pkg_modules[0].address_identifier_at(pkg_modules[0].self_handle().address);
         let closure = dependency::transitive_closure(self_addr, &corpus, true)?;
-        dependency::load_closure_modules(&closure, &corpus)?
+        let mut dep_modules = Vec::new();
+        for &addr in &closure.packages {
+            if addr == self_addr {
+                continue; // Use pkg_modules from the specified path instead
+            }
+            if let Some(pkg_dir) = corpus.find_package(&addr) {
+                let bdir = pkg_dir.join("bytecode_modules");
+                dep_modules.extend(corpus::load_modules(&bdir)?);
+            }
+        }
+        let mut all = pkg_modules;
+        all.extend(dep_modules);
+        all
     } else {
         corpus::load_modules(&bytecode_dir)?
     };
@@ -504,12 +519,12 @@ fn run_summarize_upgrades(before: ObjectID, after: ObjectID, network: CliNetwork
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
-    let sui_network: graphql::SuiNetwork = network.into();
+    let sui_network: sui_rpc::SuiNetwork = network.into();
 
     // Check lineage: fetch all versions and verify both packages appear.
     println!("Checking package lineage...");
     let versions =
-        graphql::fetch_all_package_versions(&client, sui_network, &before_str, 50, None)?;
+        sui_rpc::fetch_all_package_versions(&client, sui_network, &before_str, 50, None)?;
 
     let before_found = versions.iter().any(|v| v.address == before_str);
     let after_found = versions.iter().any(|v| v.address == after_str);
@@ -555,7 +570,7 @@ fn run_summarize_upgrades(before: ObjectID, after: ObjectID, network: CliNetwork
 
     // Fetch bytecode modules for both packages.
     println!("Fetching before package ({before})...");
-    let before_modules = graphql::fetch_package_modules(&client, sui_network, &before_str)?;
+    let before_modules = sui_rpc::fetch_package_modules(&client, sui_network, &before_str)?;
     println!(
         "  {} modules: {}",
         before_modules.len(),
@@ -567,7 +582,7 @@ fn run_summarize_upgrades(before: ObjectID, after: ObjectID, network: CliNetwork
     );
 
     println!("Fetching after package ({after})...");
-    let after_modules = graphql::fetch_package_modules(&client, sui_network, &after_str)?;
+    let after_modules = sui_rpc::fetch_package_modules(&client, sui_network, &after_str)?;
     println!(
         "  {} modules: {}",
         after_modules.len(),
@@ -604,7 +619,7 @@ fn run_package_versions(
         .timeout(Duration::from_secs(30))
         .build()?;
 
-    let versions = graphql::fetch_all_package_versions(
+    let versions = sui_rpc::fetch_all_package_versions(
         &client,
         network.into(),
         &canonical_package_id,

@@ -527,16 +527,26 @@ fn main() -> Result<()> {
             .collect();
 
         // Resolve transitive dependencies and load all modules.
-        let target_addr = match AccountAddress::from_hex_literal(&pkg.package_id) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("ERROR [address] {}: {e:#}", pkg.package_id);
-                return;
-            }
-        };
+        // Always use the bytecode from the discovered directory for the target
+        // package — the corpus may also contain an older version (at the
+        // original bytecode address) that lacks functions added in upgrades.
+        let self_addr = *modules[0].address_identifier_at(modules[0].self_handle().address);
+        let pkg_modules = modules;
         let modules = match (|| -> Result<Vec<CompiledModule>> {
-            let closure = dependency::transitive_closure(target_addr, &corpus, false)?;
-            dependency::load_closure_modules(&closure, &corpus)
+            let closure = dependency::transitive_closure(self_addr, &corpus, false)?;
+            let mut dep_modules = Vec::new();
+            for &addr in &closure.packages {
+                if addr == self_addr {
+                    continue; // Use pkg_modules from the discovered path instead
+                }
+                if let Some(pkg_dir) = corpus.find_package(&addr) {
+                    let bdir = pkg_dir.join("bytecode_modules");
+                    dep_modules.extend(load_modules(&bdir)?);
+                }
+            }
+            let mut all = pkg_modules;
+            all.extend(dep_modules);
+            Ok(all)
         })() {
             Ok(m) if !m.is_empty() => m,
             Ok(_) => return,
