@@ -1,398 +1,324 @@
-# sui-bytecode-test
+# sui-bytecode-analysis
 
-A tool for writing and running Move unit tests against compiled bytecode (`.mv` files) without requiring the original source code.
+A static analysis tool for Sui Move packages. Operates on compiled bytecode (`.mv` files) — no source code required.
 
-## What is this?
+## Static analyses
 
-`sui-bytecode-test` allows you to test Move modules when you only have their compiled bytecode. This is useful for:
+The tool runs five analyses, each answering a different security question about a package.
 
-- **Testing published packages**: Write tests for modules already deployed on-chain
-- **Testing third-party libraries**: Verify behavior of dependencies without their source
-- **Regression testing**: Ensure bytecode behavior remains consistent across updates
-- **Integration testing**: Test against production bytecode while developing
+### Object metadata
 
-## How it works
+**What objects does this package define, and how can they move around?**
 
-The tool generates Move source "stubs" from bytecode that contain all the type and function signatures. You write tests in these stubs, and the tool merges your test functions with the original bytecode implementations to run them.
+In Sui, every struct with the `key` ability is an on-chain object. The object metadata analysis identifies all such types and determines, from bytecode, how each one can be owned or transferred:
+
+- **Owned** — transferred to a specific address; only that address can use it
+- **Shared** — accessible by anyone on-chain (highest-risk category — shared objects are the ones most likely to have confused-deputy or reentrancy-adjacent bugs)
+- **Immutable** — frozen forever; no one can mutate it
+- **Party** — transferred via `transfer::public_receive`, meaning another object must "receive" it
+- **Receive** — the object is the one doing the receiving (it holds a `Receiving<T>` argument)
+
+It also flags whether a type is a **singleton** (created exactly once, usually in `init`) and whether it holds **dynamic fields** (which can introduce type-confusion risks since dynamic field keys/values are not tracked by the type system).
+
+### Permission objects
+
+**What types act as access keys or proof-of-work tokens?**
+
+Sui packages use two patterns to gate access to privileged operations:
+
+- **Capabilities** — structs whose name ends in `Cap` or `Capability`. These are typically required as reference arguments to sensitive functions (e.g. `AdminCap`). Whoever holds one can call the guarded function. The analysis identifies all capability types so you can quickly find what permissions exist and who might have them.
+
+- **Hot potatoes** — structs with *no* abilities (cannot be stored, copied, or dropped). Because they must be consumed in the same transaction they're created in, they act as a proof that some prior step completed. Common for flash loans, commit-reveal schemes, and multi-step protocols. A hot potato that leaks out of an expected call sequence is a potential vulnerability.
+
+### Entrypoints
+
+**What is the external attack surface?**
+
+The entrypoint analysis identifies every `public` and `entry` function — the functions callable from outside the package (either by transactions or by other packages). Package-internal (`public(package)`) and private functions are excluded.
+
+For each entrypoint, the analysis reports the full type signature with resolved parameter types (not generic placeholders), which gives a clear picture of what inputs callers control.
+
+### Write-set analysis
+
+**What does each function actually write, and what guards protect those writes?**
+
+The write-set analysis tracks which fields and objects a function (and its transitive callees) may modify, expressed as **access paths** relative to the function's parameters (e.g. `p0.balance`, `p1.admin`). It also tracks **ownership flows**: which objects get transferred/shared/frozen, and to where.
+
+Crucially, it tracks **guards** — the conditions under which each write occurs. A guard can be:
+- **Unconditional** — the write always happens
+- **Known condition** — the write only happens when a specific boolean expression holds (e.g. a capability check or an `assert!`)
+- **Unknown condition** — something gates the write but the analysis couldn't resolve it statically
+
+This lets you quickly distinguish "this function always overwrites the admin field" from "this function overwrites the admin field only if the caller passes an `AdminCap`".
+
+The default mode is **interprocedural** (summary-based, propagating write effects across call boundaries). Use `--intraprocedural` for a conservative per-function approximation.
+
+### Taint analysis
+
+**Can user-controlled inputs reach sensitive operations?**
+
+The taint analysis tracks data flow from *sources* to *sinks* across the entire call graph.
+
+**Sources** (where attacker-controlled data enters):
+- Entry function parameters — anything a transaction submitter provides directly
+- Values read from dynamic fields — since dynamic field types are erased, these are conservatively treated as untrusted
+
+**Sinks** (sensitive operations we care about):
+- `transfer` / `public_transfer` recipient argument — can the attacker control who receives an object?
+- `share_object` / `freeze_object` — can the attacker force an object into a shared or frozen state?
+- Object creation (`pack`) and destruction (`unpack`) — is a new object being created from tainted data?
+- `coin::split` / `balance::split` amount — can the attacker control how much is split off?
+
+A taint report means: there is a data-flow path from an untrusted input to one of these sensitive operations. Not every taint flow is a bug, but each one warrants manual review.
+
+The analysis is interprocedural by default, following call edges to see how taint propagates through helper functions.
+
+---
+
+## Binaries
+
+| Binary | Description |
+|---|---|
+| `sui-bytecode-analysis` | Main CLI: stub generation, testing, package analysis |
+| `validate-corpus` | Run analyses over many packages; check for crashes and regressions |
+| `check-deps` | Report whether a corpus is dependency-closed |
+
+---
+
+## `sui-bytecode-analysis`
+
+### `generate-stubs`
+
+Generate Move source stubs from compiled bytecode. Stubs contain all type and function signatures with `abort 0` bodies, and can be used as a base for writing tests.
+
+```
+sui-bytecode-analysis generate-stubs \
+    --input <PATH>... \
+    --output <PATH> \
+    [--name <PACKAGE_NAME>]
+```
+
+**Options:**
+- `--input` / `-i` — One or more `.mv` files or directories (searched recursively)
+- `--output` / `-o` — Output directory; a Move package is created here with `Move.toml` and generated sources
+- `--name` — Optional package name override (defaults to the first module's name)
+
+---
+
+### `test`
+
+Run Move unit tests against original compiled bytecode. Test functions are compiled from the stub package, then merged with the real bytecode implementations before execution — so tests run against the actual logic, not the `abort 0` stubs.
+
+```
+sui-bytecode-analysis test \
+    --bytecode <PATH>... \
+    --package <PATH> \
+    [--filter <REGEX>] \
+    [--threads <N>] \
+    [--coverage]
+```
+
+**Options:**
+- `--bytecode` — Original `.mv` files or directories (provides real implementations)
+- `--package` — Path to test package directory (must contain `Move.toml`)
+- `--filter` — Regex to filter test names
+- `--threads` — Number of parallel threads (0 = auto-detect, default)
+- `--coverage` — Collect coverage information
+
+**How it works:**
 
 ```
 Bytecode (.mv) → Generate Stubs → Write Tests → Run Against Original Bytecode
 ```
 
-## Installation
-
-```bash
-cargo install --path crates/sui-bytecode-test
-```
-
-Or use directly via cargo:
-
-```bash
-cargo run -p sui-bytecode-test -- <command>
-```
-
-## Quick Start
-
-### 1. Generate stubs from bytecode
-
-Suppose you have a compiled module `vault.mv`:
-
-```bash
-sui-bytecode-test generate-stubs \
-    --input ./bytecode/vault.mv \
-    --output ./my-tests/
-```
-
-This creates a Move package at `./my-tests/` with:
-- `Move.toml` - Package manifest
-- `sources/vault.move` - Stub with all declarations
-
-The generated stub looks like:
-
-```move
-module library::vault {
-    // ══════════════════════════════════════════════════════════════════
-    // AUTO-GENERATED STUB - DO NOT EDIT ABOVE THIS LINE
-    // ══════════════════════════════════════════════════════════════════
-
-    public struct Vault has drop { /* fields omitted */ }
-
-    public fun new(): Vault { abort 0 }
-    public fun check_secret(vault: &Vault, guess: u64): bool { abort 0 }
-
-    // ══════════════════════════════════════════════════════════════════
-    // ADD YOUR TESTS BELOW
-    // ══════════════════════════════════════════════════════════════════
-
-}
-```
-
-### 2. Write your tests
-
-Edit `my-tests/sources/vault.move` and add tests below the marker:
-
-```move
-module library::vault {
-    // ... auto-generated declarations above ...
-
-    // ══════════════════════════════════════════════════════════════════
-    // ADD YOUR TESTS BELOW
-    // ══════════════════════════════════════════════════════════════════
-
-    #[test]
-    fun test_new_vault_has_default_secret() {
-        let vault = new();
-        // The vault should accept secret 12345
-        assert!(check_secret(&vault, 12345), 0);
-    }
-
-    #[test]
-    fun test_wrong_secret_rejected() {
-        let vault = new();
-        // Wrong secrets should be rejected
-        assert!(!check_secret(&vault, 0), 1);
-    }
-}
-```
-
-**Important**: Tests must use the `#[test]` attribute to be detected by the test runner.
-
-### 3. Run tests
-
-```bash
-sui-bytecode-test test \
-    --bytecode ./bytecode/ \
-    --package ./my-tests/
-```
-
-Output:
-
-```
-[ PASS    ] library::vault::test_new_vault_has_default_secret
-[ PASS    ] library::vault::test_wrong_secret_rejected
-
-Test result: OK. Total tests: 2; passed: 2; failed: 0
-```
-
-The tests execute using the **real implementations** from the original bytecode, not the `abort 0` stubs!
-
-## Advanced Usage
-
-### Testing private functions
-
-Private functions aren't directly accessible from tests, but you can create `#[test_only]` helpers in your stub:
-
-```move
-module library::vault {
-    // ... declarations ...
-
-    #[test_only]
-    fun create_custom_vault(secret: u64): Vault {
-        // This calls the private create_vault function
-        create_vault(secret)
-    }
-
-    #[test]
-    fun test_custom_secret() {
-        let vault = create_custom_vault(99999);
-        assert!(check_secret(&vault, 99999), 0);
-    }
-}
-```
-
-The bytecode merger will combine your test helper with the real `create_vault` implementation.
-
-### Cross-package testing
-
-You can create a separate test package that depends on the generated stub:
-
-**Step 1**: Generate stubs with a specific package name:
-
-```bash
-sui-bytecode-test generate-stubs \
-    --input ./bytecode/vault.mv \
-    --output ./vault-stubs/
-```
-
-Edit `vault-stubs/sources/vault.move` to add `#[test_only]` helpers (but no tests):
-
-```move
-module library::vault {
-    // ... declarations ...
-
-    #[test_only]
-    public fun create_vault_for_testing(secret: u64): Vault {
-        create_vault(secret)
-    }
-}
-```
-
-**Step 2**: Create a separate test package that depends on the stub:
-
-`my-tests/Move.toml`:
-```toml
-[package]
-name = "my-tests"
-edition = "2024.beta"
-
-[dependencies]
-Sui = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-framework", rev = "framework/testnet" }
-vault = { local = "../vault-stubs" }
-
-[addresses]
-my_tests = "0x0"
-```
-
-`my-tests/sources/vault_tests.move`:
-```move
-module my_tests::vault_tests {
-    use library::vault;
-
-    #[test]
-    fun test_custom_vault() {
-        let vault = vault::create_vault_for_testing(42);
-        assert!(vault::check_secret(&vault, 42), 0);
-    }
-}
-```
-
-**Step 3**: Run tests:
-
-```bash
-sui-bytecode-test test \
-    --bytecode ./bytecode/vault.mv \
-    --package ./my-tests/
-```
-
-The test runner will merge the original bytecode with both the stub's helpers and your test package's tests.
-
-### Filtering tests
-
-Run only tests matching a pattern:
-
-```bash
-sui-bytecode-test test \
-    --bytecode ./bytecode/ \
-    --package ./my-tests/ \
-    --filter "custom"
-```
-
-### Controlling parallelism
-
-```bash
-sui-bytecode-test test \
-    --bytecode ./bytecode/ \
-    --package ./my-tests/ \
-    --threads 4
-```
-
-Use `--threads 0` for automatic detection (default).
-
-## Example: Testing a Published Module
-
-Suppose you want to test a module published on Sui testnet:
-
-**1. Download the bytecode** (using Sui CLI or API):
-
-```bash
-sui client object <PACKAGE_ID> --json > package.json
-# Extract bytecode modules from the JSON
-```
-
-**2. Generate stubs**:
-
-```bash
-sui-bytecode-test generate-stubs \
-    --input ./downloaded-modules/ \
-    --output ./my-tests/
-```
-
-**3. Add any necessary dependencies** to `my-tests/Move.toml`:
-
-```toml
-[dependencies]
-Sui = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-framework", rev = "framework/testnet" }
-```
-
-**4. Write tests** in the generated stubs
-
-**5. Run tests**:
-
-```bash
-sui-bytecode-test test \
-    --bytecode ./downloaded-modules/ \
-    --package ./my-tests/
-```
-
-## Command Reference
-
-### `generate-stubs`
-
-Generate Move source stubs from bytecode.
-
-```bash
-sui-bytecode-test generate-stubs \
-    --input <PATH>... \       # Input .mv files or directories
-    --output <PATH>            # Output directory for stub package
-```
-
-**Options**:
-- `--input` / `-i`: One or more paths to `.mv` files or directories containing them (recursive search)
-- `--output` / `-o`: Directory where the stub package will be created
-
-### `test`
-
-Run tests against bytecode.
-
-```bash
-sui-bytecode-test test \
-    --bytecode <PATH>... \     # Original .mv files or directories
-    --package <PATH> \         # Test package directory
-    [--filter <PATTERN>] \     # Optional test name filter (regex)
-    [--threads <N>]            # Number of threads (0 = auto)
-```
-
-**Options**:
-- `--bytecode`: Paths to original `.mv` files or directories (provides real implementations)
-- `--package`: Path to test package directory (must contain `Move.toml`)
-- `--filter`: Optional regex pattern to filter test names
-- `--threads`: Number of parallel threads (default: 0 = auto-detect)
-
-## Limitations
-
-- **Bytecode only**: You need the compiled `.mv` files. Source-only packages must be compiled first.
-- **Address consistency**: The stub package must use the same addresses as the original bytecode.
-- **Framework dependencies**: Tests requiring Sui framework features need appropriate dependencies in `Move.toml`.
-- **Test attributes required**: Tests must use `#[test]` attributes; simple `test_` prefix is not sufficient.
-
-## FAQ
-
-**Q: Can I test modules I don't have source code for?**
-
-A: Yes! That's the primary use case. You only need the `.mv` bytecode files.
-
-**Q: Do I need to recompile the original package?**
-
-A: No. The tool works with existing compiled bytecode. You only compile your test code.
-
-**Q: Can tests access private functions?**
-
-A: Not directly, but you can create `#[test_only]` wrapper functions in the stub that call private functions. The bytecode merger gives these wrappers access to the real implementations.
-
-**Q: What if the bytecode uses a different edition than my tests?**
-
-A: The stub generator detects the edition from bytecode metadata. Make sure your test package uses a compatible edition in `Move.toml`.
-
-**Q: Can I test multiple modules together?**
-
-A: Yes! Provide multiple `.mv` files or a directory to `generate-stubs`, and all modules will be included in the stub package.
+Test functions in the stub package are bytecode-merged with the real implementations, giving tests access to private functions. Only functions annotated with `#[test]` are executed.
 
 ---
 
-## Implementation Details
+### `summarize-package`
 
-For those interested in how the tool works internally:
+Analyze a single package and print:
+- **Object metadata** — every struct with `key` ability: ownership modes (Owned/Immutable/Shared/Party/Receive), singleton status, and whether the type uses dynamic fields
+- **Permission objects** — capabilities (structs ending in `Cap`/`Capability`) and hot potatoes (structs with no abilities)
+- **Entrypoints** — `public` and `entry` functions with their write-sets and ownership flows, showing which parameters/fields are written and how objects are transferred
+- **Taint flows** — data-flow paths from user-controlled inputs to sensitive sinks (object transfers, capability checks)
 
-### Architecture
-
-The tool consists of three main components:
-
-1. **Stub Generator** (`src/stub_generator.rs`)
-   - Deserializes `.mv` files using `move-binary-format`
-   - Extracts types, functions, and signatures
-   - Generates compilable Move source with `abort 0` bodies
-   - Creates a valid Move package with `Move.toml`
-
-2. **Bytecode Merger** (`src/bytecode_merger.rs`)
-   - Combines original bytecode with compiled test functions
-   - Remaps pool indices (identifiers, signatures, constants, handles)
-   - Adds test function definitions to the original module
-   - Produces merged bytecode that passes the verifier
-
-3. **Test Runner** (`src/runner.rs`)
-   - Compiles test package using `sui-move-build`
-   - Merges test bytecode with original implementations
-   - Executes tests using `move-unit-test`'s `TestRunner`
-   - Returns diagnostics (pass/fail counts)
-
-### Bytecode Merging
-
-The merger works by:
-
-1. Starting with the original module as the base (contains real implementations)
-2. Identifying new functions in the test module (those not in original)
-3. Adding required pool entries (identifiers, signatures, etc.) to the base
-4. Remapping all bytecode indices to reference the merged pools
-5. Appending test function definitions to the base module
-
-This preserves the original implementations while adding test functions to the same module, giving tests full access to private functions.
-
-### Dependencies
-
-- `sui-move-build`: Compiles test packages using Sui's Move compiler
-- `move-binary-format`: Bytecode serialization/deserialization
-- `move-unit-test`: Test runner infrastructure
-- `move-compiler`: Test plan extraction
-- `move-core-types`: Module IDs, addresses, identifiers
-
-### Testing
-
-The crate includes end-to-end tests that verify:
-- Private function access via bytecode merging
-- Cross-package testing with `#[test_only]` helpers
-- Test execution with real bytecode implementations
-
-Run tests:
-```bash
-cargo test -p sui-bytecode-test
+```
+sui-bytecode-analysis summarize-package \
+    --path <PKG_DIR> \
+    [--all-functions] \
+    [--intraprocedural] \
+    [--no-taint] \
+    [--corpus-root <PATH>] \
+    [--dataset <NAME>]
 ```
 
-## Contributing
+**Options:**
+- `--path` / `-p` — Package directory containing a `bytecode_modules/` subdirectory
+- `--all-functions` — Show all functions, not just entrypoints and `init`
+- `--intraprocedural` — Use intraprocedural write-set analysis instead of the default interprocedural (summary-based) analysis
+- `--no-taint` — Skip taint analysis
+- `--corpus-root` — Root of the package corpus for automatic dependency resolution. If omitted, the tool attempts to auto-detect the corpus layout from `--path`. Without a corpus, only the target package's modules are loaded (cross-package calls may be unresolved).
+- `--dataset` — Dataset subdirectory within `--corpus-root` (default: `mainnet_most_used`)
 
-Contributions welcome! Please ensure:
-- All tests pass: `cargo test -p sui-bytecode-test`
-- Code passes clippy: `cargo clippy -p sui-bytecode-test -- -D warnings`
-- New features include tests
+**Corpus auto-detection:** If `--path` matches the corpus layout (`{corpus_root}/{dataset}/0xNN/{pkg_id}/`), dependencies are resolved automatically without passing `--corpus-root`.
+
+**Example output:**
+
+```
+=== Object Metadata ===
+vault::Vault
+  Ownership: Owned
+  Singleton: false
+  Dynamic fields: false
+
+=== Permission Objects ===
+vault::AdminCap
+  Kind: Capability
+
+=== Entrypoints ===
+vault::deposit(vault: &mut Vault, coin: Coin<SUI>, ctx: &mut TxContext)
+  Writes: p0.balance
+  Ownership flows: (none)
+
+=== Taint Flows ===
+vault::withdraw:
+  p1 (AdminCap) -> transfer::public_transfer(p0, ...)
+```
+
+---
+
+### `summarize-upgrades`
+
+Fetch two versions of a package from the Sui network and show what changed between them: modules added/removed, types added/removed, functions added/removed/disabled, and bytecode-level diffs for changed functions.
+
+```
+sui-bytecode-analysis summarize-upgrades \
+    --before <PACKAGE_ID> \
+    --after <PACKAGE_ID> \
+    [--network mainnet|testnet|devnet]
+```
+
+**Options:**
+- `--before` — Object ID of the older package version
+- `--after` — Object ID of the newer package version
+- `--network` — Target Sui network (default: `mainnet`)
+
+The command verifies that both IDs are in the same upgrade lineage and that `--before` is an older version than `--after` before fetching bytecode.
+
+---
+
+### `package-versions`
+
+List all on-chain versions of a package by querying Sui's gRPC API.
+
+```
+sui-bytecode-analysis package-versions \
+    --package-id <ID> \
+    [--network mainnet|testnet|devnet] \
+    [--page-size <N>] \
+    [--max-results <N>]
+```
+
+**Options:**
+- `--package-id` — Package object ID (e.g. `0xabc...`)
+- `--network` — Target Sui network (default: `mainnet`)
+- `--page-size` — Number of records per page (default: 50)
+- `--max-results` — Cap the total results returned (all versions if omitted)
+
+Output is a table of `package_id`, `version`, `digest`, and `previous_tx`.
+
+---
+
+## `validate-corpus`
+
+Batch-processes a corpus of packages to check for crashes and regressions. Runs in parallel using Rayon.
+
+```
+cargo run --release --bin validate-corpus -- \
+    [--corpus-root <PATH>] \
+    [--dataset <NAME>] \
+    [--analyses call-graphs,dataflow,entrypoints,object-metadata] \
+    [--generate] \
+    [--output-dir <PATH>] \
+    [--filter <PREFIX>] \
+    [--intraprocedural] \
+    [--no-taint]
+```
+
+**Options:**
+- `--corpus-root` — Root of the packages directory (default: `/Users/shb/sui-packages/packages`)
+- `--dataset` — Dataset subdirectory (default: `mainnet_most_used`)
+- `--analyses` — Comma-separated list of analyses to run. Valid values: `call-graphs`, `dataflow`, `entrypoints`, `object-metadata`. Defaults to all four.
+- `--generate` — Write extracted call graphs as `call_graph_generated.json` in each package directory. Requires `--analyses call-graphs`.
+- `--output-dir` — Alternate output directory when using `--generate`
+- `--filter` — Process only packages whose ID starts with this prefix (e.g. `0x00`)
+- `--intraprocedural` — Use per-function write-set analysis instead of the default interprocedural
+- `--no-taint` — Skip taint analysis (which runs by default alongside `dataflow`)
+
+**Analyses:**
+- `call-graphs` — Extracts per-module call graphs and compares against `call_graph.json` reference files if present
+- `dataflow` — Runs liveness, reaching-definitions, write-set, and (by default) taint analyses
+- `entrypoints` — Identifies all public/entry functions across each package
+- `object-metadata` — Discovers object types, ownership modes, singletons, and dynamic-field usage
+
+**Example:**
+
+```
+time cargo run --release --bin validate-corpus -- \
+    --dataset mainnet_most_used
+```
+
+---
+
+## `check-deps`
+
+Reports how many packages in a corpus have their full transitive dependency closure present, and which dependencies are missing.
+
+```
+cargo run --release --bin check-deps -- \
+    [--corpus-root <PATH>] \
+    [--dataset <NAME>] \
+    [--filter <PREFIX>] \
+    [--verbose]
+```
+
+**Options:**
+- `--corpus-root` — Root of the packages directory (default: `/Users/shb/sui-packages/packages`)
+- `--dataset` — Dataset to check (default: `mainnet_most_used`)
+- `--filter` — Process only packages with IDs starting with this prefix
+- `--verbose` — Print per-package missing-dependency breakdown
+
+Output includes:
+- Total packages, how many are dependency-closed, how many are incomplete
+- All unique missing dependency addresses ranked by how many packages need them
+- Whether each missing address is available in the `mainnet` fallback corpus
+
+---
+
+## Corpus layout
+
+The tools expect packages organized as:
+
+```
+{corpus_root}/{dataset}/0xNN/{package_id}/bytecode_modules/*.mv
+```
+
+Where `0xNN` is a two-hex-digit prefix directory used for sharding (e.g. `0x00`, `0x1a`).
+
+---
+
+## Building
+
+```bash
+cargo build --release
+```
+
+## Running tests
+
+```bash
+cargo test
+```
 
 ## License
 
