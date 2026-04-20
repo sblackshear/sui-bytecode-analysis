@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use sui_bytecode_analysis::{
     call_graph::{CallGraph, FunctionId},
     corpus::{Corpus, PackageDir, load_modules},
-    dataflow::analyses::{liveness, reaching_defs, taint, write_set},
-    dependency, entrypoints, native_models, object_metadata,
+    dataflow::analyses::{liveness, permission_check, reaching_defs, taint, write_set},
+    dependency, entrypoints, native_models, object_metadata, permission_objects,
 };
 
 #[derive(Parser)]
@@ -38,8 +38,9 @@ struct Cli {
     dataset: String,
 
     /// Comma-separated list of analyses to run.
-    /// Valid values: call-graphs, dataflow, entrypoints, object-metadata. Default: all.
-    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string(), "entrypoints".to_string(), "object-metadata".to_string()])]
+    /// Valid values: call-graphs, dataflow, entrypoints, object-metadata,
+    /// permission-check. Default: all.
+    #[arg(long, value_delimiter = ',', default_values_t = vec!["call-graphs".to_string(), "dataflow".to_string(), "entrypoints".to_string(), "object-metadata".to_string(), "permission-check".to_string()])]
     analyses: Vec<String>,
 
     /// Write generated call graphs as `call_graph_generated.json` (only with call-graphs).
@@ -409,6 +410,55 @@ fn run_dataflow(
     Ok(stats)
 }
 
+// ── Permission-check analysis ───────────────────────────────────────────────
+
+#[derive(Default)]
+struct PermCheckStats {
+    /// Entrypoints analyzed (i.e. public/entry fns with at least one
+    /// permission-object parameter).
+    entrypoints_analyzed: usize,
+    /// Entrypoints flagged (at least one non-excluded field not asserted).
+    entrypoints_flagged: usize,
+    /// Total missing-field findings across all flagged entrypoints.
+    missing_fields: usize,
+}
+
+fn run_permission_check(modules: &[CompiledModule]) -> Result<PermCheckStats> {
+    let perm_table = permission_objects::analyze(modules);
+    if perm_table.is_empty() {
+        return Ok(PermCheckStats::default());
+    }
+
+    let model = dependency::build_model(modules);
+    let stackless = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        move_stackless_bytecode_2::from_model(&model, false)
+    })) {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(e),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<String>()
+                .map(|s| s.as_str())
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            bail!("translator panicked: {msg}");
+        }
+    };
+
+    let reports = permission_check::analyze_entrypoints(modules, &stackless, &perm_table)?;
+
+    let mut stats = PermCheckStats::default();
+    for report in reports.values() {
+        stats.entrypoints_analyzed += 1;
+        let missing: usize = report.params.iter().map(|p| p.missing_fields.len()).sum();
+        if missing > 0 {
+            stats.entrypoints_flagged += 1;
+            stats.missing_fields += missing;
+        }
+    }
+    Ok(stats)
+}
+
 // ── Main ────────────────────────────────────────────────────────────────────
 
 fn main() -> Result<()> {
@@ -418,11 +468,17 @@ fn main() -> Result<()> {
     let run_dataflow_analysis = cli.analyses.iter().any(|a| a == "dataflow");
     let run_entrypoints_analysis = cli.analyses.iter().any(|a| a == "entrypoints");
     let run_object_metadata_analysis = cli.analyses.iter().any(|a| a == "object-metadata");
+    let run_permission_check_analysis = cli.analyses.iter().any(|a| a == "permission-check");
 
     for a in &cli.analyses {
-        if a != "call-graphs" && a != "dataflow" && a != "entrypoints" && a != "object-metadata" {
+        if a != "call-graphs"
+            && a != "dataflow"
+            && a != "entrypoints"
+            && a != "object-metadata"
+            && a != "permission-check"
+        {
             bail!(
-                "unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints, object-metadata"
+                "unknown analysis: '{a}'. Valid values: call-graphs, dataflow, entrypoints, object-metadata, permission-check"
             );
         }
     }
@@ -473,6 +529,13 @@ fn main() -> Result<()> {
     let ep_total_entrypoints = AtomicUsize::new(0);
     let ep_total_modules = AtomicUsize::new(0);
 
+    // Permission-check counters.
+    let pc_pass = AtomicUsize::new(0);
+    let pc_error = AtomicUsize::new(0);
+    let pc_entrypoints_analyzed = AtomicUsize::new(0);
+    let pc_entrypoints_flagged = AtomicUsize::new(0);
+    let pc_missing_fields = AtomicUsize::new(0);
+
     // Object-metadata counters.
     let om_pass = AtomicUsize::new(0);
     let om_error = AtomicUsize::new(0);
@@ -511,6 +574,9 @@ fn main() -> Result<()> {
                 }
                 if run_object_metadata_analysis {
                     om_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_permission_check_analysis {
+                    pc_error.fetch_add(1, Ordering::Relaxed);
                 }
                 return;
             }
@@ -563,6 +629,9 @@ fn main() -> Result<()> {
                 }
                 if run_object_metadata_analysis {
                     om_error.fetch_add(1, Ordering::Relaxed);
+                }
+                if run_permission_check_analysis {
+                    pc_error.fetch_add(1, Ordering::Relaxed);
                 }
                 return;
             }
@@ -628,6 +697,23 @@ fn main() -> Result<()> {
                 Err(e) => {
                     ep_error.fetch_add(1, Ordering::Relaxed);
                     eprintln!("ERROR [entrypoints] {}: {e:#}", pkg.package_id);
+                }
+            }
+        }
+
+        // Permission-check analysis.
+        if run_permission_check_analysis {
+            match run_permission_check(&modules) {
+                Ok(stats) => {
+                    pc_pass.fetch_add(1, Ordering::Relaxed);
+                    pc_entrypoints_analyzed
+                        .fetch_add(stats.entrypoints_analyzed, Ordering::Relaxed);
+                    pc_entrypoints_flagged.fetch_add(stats.entrypoints_flagged, Ordering::Relaxed);
+                    pc_missing_fields.fetch_add(stats.missing_fields, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    pc_error.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("ERROR [permission-check] {}: {e:#}", pkg.package_id);
                 }
             }
         }
@@ -724,6 +810,21 @@ fn main() -> Result<()> {
         let n_mod = ep_total_modules.load(Ordering::Relaxed);
         eprintln!("[entrypoints] {pass} passed, {errors} errors");
         eprintln!("[entrypoints] found: {n_ep} entrypoints across {n_mod} modules");
+        if errors > 0 {
+            has_failures = true;
+        }
+    }
+
+    if run_permission_check_analysis {
+        let pass = pc_pass.load(Ordering::Relaxed);
+        let errors = pc_error.load(Ordering::Relaxed);
+        let analyzed = pc_entrypoints_analyzed.load(Ordering::Relaxed);
+        let flagged = pc_entrypoints_flagged.load(Ordering::Relaxed);
+        let missing = pc_missing_fields.load(Ordering::Relaxed);
+        eprintln!("[permission-check] {pass} passed, {errors} errors");
+        eprintln!(
+            "[permission-check] {analyzed} entrypoints analyzed, {flagged} flagged, {missing} missing-field findings"
+        );
         if errors > 0 {
             has_failures = true;
         }
