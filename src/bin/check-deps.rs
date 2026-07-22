@@ -24,7 +24,8 @@ use sui_bytecode_analysis::{
 #[command(about = "Check dependency closure of a bytecode corpus")]
 struct Cli {
     /// Root directory of the sui-packages corpus (contains dataset subdirs).
-    #[arg(long, default_value = "/Users/shb/sui-packages/packages")]
+    /// May also be set via the SUI_PACKAGES_ROOT environment variable.
+    #[arg(long, env = "SUI_PACKAGES_ROOT")]
     corpus_root: PathBuf,
 
     /// Primary dataset to check (subdirectory of corpus-root).

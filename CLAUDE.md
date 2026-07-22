@@ -25,11 +25,12 @@ Before opening a pull request, complete everything in the pre-commit checklist a
 
 1. **Run the corpus validation on `mainnet_most_used`.** Execute a timed run to check for crashes and regressions:
    ```
-   time cargo run --release --bin validate-corpus -- --dataset-path /Users/shb/sui-packages/packages/mainnet_most_used
+   export SUI_PACKAGES_ROOT=/path/to/sui-packages/packages
+   time cargo run --release --bin validate-corpus -- --dataset mainnet_most_used
    ```
    Confirm there are **zero crashes/panics** across all 1000 packages. Report the wall-clock time in the PR description or conversation.
 
-2. **Check that we have documented any significant new features, consequential design decisions, or limitations.** These should go in the README.md, CLI help instructions, `decisions.md`, `limitations.md` or `docs/` folder as appropriate. Feel free to ask if you're not sure about significance
+2. **Check that we have documented any significant new features, consequential design decisions, or limitations.** These should go in the README.md, CLI help instructions, `docs/decisions.md`, `docs/limitations.md` or the `docs/` folder as appropriate. Feel free to ask if you're not sure about significance
 
 
 *NEVER* push directly to `main`
