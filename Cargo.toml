@@ -7,7 +7,7 @@ edition = "2024"
 authors = ["Mysten Labs <eng@mystenlabs.com>"]
 license = "Apache-2.0"
 publish = true
-description = "Run Move unit tests against compiled bytecode"
+description = "Static analysis suite for Sui Move bytecode, plus a bytecode-level Move test runner"
 repository = "https://github.com/MystenLabs/sui"
 
 [[bin]]
@@ -22,9 +22,13 @@ path = "src/bin/corpus-stub-generator.rs"
 name = "validate-corpus"
 path = "src/bin/validate-corpus.rs"
 
+[[bin]]
+name = "check-deps"
+path = "src/bin/check-deps.rs"
+
 [dependencies]
 # CLI
-clap = "4.5"
+clap = { version = "4.5", features = ["derive", "env"] }
 anyhow = "1.0"
 
 # Sui infrastructure (pinned 2026-02-13, sui main @ 1a48bedd78)

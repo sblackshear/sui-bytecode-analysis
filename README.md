@@ -247,7 +247,7 @@ cargo run --release --bin validate-corpus -- \
 ```
 
 **Options:**
-- `--corpus-root` — Root of the packages directory (default: `/Users/shb/sui-packages/packages`)
+- `--corpus-root` — Root of the packages directory (required; may also be set via the `SUI_PACKAGES_ROOT` environment variable)
 - `--dataset` — Dataset subdirectory (default: `mainnet_most_used`)
 - `--analyses` — Comma-separated list of analyses to run. Valid values: `call-graphs`, `dataflow`, `entrypoints`, `object-metadata`. Defaults to all four.
 - `--generate` — Write extracted call graphs as `call_graph_generated.json` in each package directory. Requires `--analyses call-graphs`.
@@ -284,7 +284,7 @@ cargo run --release --bin check-deps -- \
 ```
 
 **Options:**
-- `--corpus-root` — Root of the packages directory (default: `/Users/shb/sui-packages/packages`)
+- `--corpus-root` — Root of the packages directory (required; may also be set via the `SUI_PACKAGES_ROOT` environment variable)
 - `--dataset` — Dataset to check (default: `mainnet_most_used`)
 - `--filter` — Process only packages with IDs starting with this prefix
 - `--verbose` — Print per-package missing-dependency breakdown

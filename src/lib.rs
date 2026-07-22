@@ -1,18 +1,26 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A tool for running Move unit tests against compiled bytecode (.mv files).
+//! A static-analysis suite for Sui Move packages, operating directly on
+//! compiled bytecode (`.mv` files) with no source required.
 //!
-//! This crate provides functionality to:
-//! 1. Generate compilable stub source files from bytecode modules
-//! 2. Merge test functions with original bytecode implementations
-//! 3. Execute tests against the merged bytecode
+//! The crate has two halves:
 //!
-//! # Workflow
+//! **Static analyses** ([`dataflow`], [`object_metadata`], [`entrypoints`],
+//! [`permission_objects`], [`call_graph`]) answer security questions about a
+//! package: what objects it defines and how they move, what acts as an access
+//! key, what each function writes and under what guards, and whether
+//! user-controlled inputs can reach sensitive operations. These are built on a
+//! generic dataflow engine ([`dataflow::analysis`]) with reusable abstract
+//! domains ([`access_path`], [`access_path_trie`], [`value`]).
 //!
-//! 1. Use `StubGenerator` to create a stub package from `.mv` files
+//! **Bytecode test runner** ([`StubGenerator`], [`BytecodeMerger`],
+//! [`BytecodeTestRunner`]) runs Move unit tests against original compiled
+//! bytecode:
+//!
+//! 1. Use [`StubGenerator`] to create a stub package from `.mv` files
 //! 2. Write test functions in the generated stub source files
-//! 3. Use `BytecodeTestRunner` to execute tests against the original bytecode
+//! 3. Use [`BytecodeTestRunner`] to execute tests against the original bytecode
 
 pub mod access_path;
 pub mod access_path_trie;

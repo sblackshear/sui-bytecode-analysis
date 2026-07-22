@@ -1,4 +1,4 @@
-// Copyright (c) The Move Contributors
+// Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Corpus Stub Generator
@@ -20,19 +20,21 @@ use walkdir::WalkDir;
 #[command(name = "corpus-stub-generator")]
 #[command(about = "Generate test wrapper modules for Move corpus")]
 struct Args {
-    /// Root directory of the corpus
-    #[arg(
-        long,
-        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used"
-    )]
+    /// Root directory of the corpus (a dataset directory such as
+    /// `.../mainnet_most_used`). May also be set via SUI_CORPUS_ROOT.
+    #[arg(long, env = "SUI_CORPUS_ROOT")]
     corpus_root: PathBuf,
 
-    /// Output directory for generated stubs
-    #[arg(
-        long,
-        default_value = "/Users/shb/sui-packages/packages/mainnet_most_used_stubs"
-    )]
+    /// Output directory for generated stubs.
+    /// May also be set via the SUI_STUBS_ROOT environment variable.
+    #[arg(long, env = "SUI_STUBS_ROOT")]
     output_root: PathBuf,
+
+    /// Root of a local Sui checkout, used only with --coverage to locate the
+    /// `move-package-alt` binary at `<sui-root>/target/debug/move-package-alt`.
+    /// May also be set via the SUI_ROOT environment variable.
+    #[arg(long, env = "SUI_ROOT")]
+    sui_root: Option<PathBuf>,
 
     /// Parse and analyze without writing files
     #[arg(long)]
@@ -186,7 +188,12 @@ fn main() -> Result<()> {
 
     if args.coverage && !args.dry_run {
         println!("\n=== Starting Coverage Collection ===");
-        let coverage_results = collect_coverage(&args.corpus_root, &module_infos, args.verbose)?;
+        let sui_root = args.sui_root.as_ref().context(
+            "--coverage requires --sui-root (or SUI_ROOT) pointing at a local Sui checkout \
+             that provides target/debug/move-package-alt",
+        )?;
+        let coverage_results =
+            collect_coverage(&args.output_root, sui_root, &module_infos, args.verbose)?;
         let report = generate_coverage_report(&coverage_results);
 
         let report_json = serde_json::to_string_pretty(&report)?;
@@ -473,20 +480,19 @@ fn generate_root_manifest(output_root: &Path) -> Result<()> {
 }
 
 fn collect_coverage(
-    _corpus_root: &Path,
+    stubs_dir: &Path,
+    sui_root: &Path,
     module_infos: &[ModuleInfo],
     verbose: bool,
 ) -> Result<Vec<CoverageResult>> {
     println!("Building stubs package...");
 
-    let stubs_dir = PathBuf::from("/Users/shb/sui-packages/packages/mainnet_most_used_stubs");
-    let sui_root = PathBuf::from("/Users/shb/sui");
     let move_package_bin = sui_root.join("target/debug/move-package-alt");
 
     // Try to build the package
     let build_output = Command::new(&move_package_bin)
         .args(["build", "--environment", "mainnet", "--path"])
-        .arg(&stubs_dir)
+        .arg(stubs_dir)
         .output()?;
 
     if !build_output.status.success() {
@@ -503,7 +509,7 @@ fn collect_coverage(
     println!("Running tests...");
     let test_output = Command::new(&move_package_bin)
         .args(["test", "--environment", "mainnet", "--path"])
-        .arg(&stubs_dir)
+        .arg(stubs_dir)
         .output()?;
 
     let stdout = String::from_utf8_lossy(&test_output.stdout);

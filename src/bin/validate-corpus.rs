@@ -30,7 +30,8 @@ use sui_bytecode_analysis::{
 #[command(about = "Run call-graph and/or dataflow analyses on mainnet packages")]
 struct Cli {
     /// Root directory of the sui-packages corpus (contains dataset subdirs).
-    #[arg(long, default_value = "/Users/shb/sui-packages/packages")]
+    /// May also be set via the SUI_PACKAGES_ROOT environment variable.
+    #[arg(long, env = "SUI_PACKAGES_ROOT")]
     corpus_root: PathBuf,
 
     /// Primary dataset to validate (subdirectory of corpus-root).

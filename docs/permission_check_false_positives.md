@@ -7,16 +7,11 @@ of the Sui framework package (`0x2`), which reproduces every major pattern.
 
 ## Setup
 
-`src/bin/perm-check-detail.rs` is an investigation-only binary that runs the
-analysis over one or more corpus packages and prints per-entrypoint findings
-(which fields of which permission-object parameter were never observed flowing
-into an abort-gating condition). Example:
-
-```
-cargo run --release --bin perm-check-detail -- \
-    --filter 0x0000000000000000000000000000000000000000000000000000000000000002 \
-    --flagged-only
-```
+The findings below were gathered by running the permission-check analysis over
+the `mainnet_most_used` corpus and inspecting, per entrypoint, which fields of
+which permission-object parameter were never observed flowing into an
+abort-gating condition. The framework package (`0x2`) reproduces every major
+pattern and was used as the reference for triage.
 
 ## Findings
 
