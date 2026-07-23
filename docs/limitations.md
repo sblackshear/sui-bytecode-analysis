@@ -50,7 +50,7 @@ The proper fix is to add widening to the taint trie (e.g., collapsing access pat
 
 ## Permission-check analysis: intraprocedural false positives
 
-The permission-check analysis is purely intraprocedural: calls drop the tracked field tags, so `assert!`s performed inside helper functions (or via patterns like config-table lookups, versioned wrappers, or witness types) are invisible to it. On the `mainnet_most_used` corpus this flags roughly 57% of permission-taking entrypoints, the large majority of which are believed to be false positives. See [permission_check_false_positives.md](permission_check_false_positives.md) for a triage of the common patterns and proposed refinements.
+The permission-check analysis is purely intraprocedural: calls drop the tracked field tags, so `assert!`s performed inside helper functions (or via patterns like config-table lookups, versioned wrappers, or witness types) are invisible to it. On the `mainnet_most_used` corpus this flags roughly 57% of permission-taking entrypoints (25,872 of 45,318), the large majority of which are believed to be false positives from those patterns. Making the analysis interprocedural (or whitelisting known-assert helpers) would cut the noise substantially.
 
 ## Interprocedural analysis: return value join
 

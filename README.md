@@ -79,7 +79,7 @@ The analysis is interprocedural by default, following call edges to see how tain
 
 For every entrypoint (`public` or `entry` function) that takes a permission object (capability or hot potato) as a parameter, the permission-check analysis verifies that each field of that object is read and that the read value flows into the condition of an `assert!` on at least one path. Fields named `id` or `dummy_field` are excluded. A field that never reaches an abort-gating condition is reported as unchecked — a hint that the function may accept *any* instance of the capability type without inspecting its scope, tier, or other restrictions.
 
-The analysis is purely intraprocedural: calls drop the tracked field tags, so checks performed inside helper functions are not seen. This makes it noisy in practice — see [docs/permission_check_false_positives.md](docs/permission_check_false_positives.md) for a triage of false-positive patterns on mainnet and proposed refinements.
+The analysis is purely intraprocedural: calls drop the tracked field tags, so checks performed inside helper functions are not seen. This makes it noisy in practice — on mainnet, most flags come from patterns like helper-function asserts and config-table lookups rather than genuinely unchecked capabilities (see `docs/limitations.md`).
 
 ---
 
