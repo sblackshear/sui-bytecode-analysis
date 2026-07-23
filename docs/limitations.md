@@ -48,6 +48,10 @@ When the limit is hit, the analysis returns results based on the state computed 
 
 The proper fix is to add widening to the taint trie (e.g., collapsing access paths with distinct dynamic-field keys into a wildcard after a threshold), matching what the write-set trie already does for vector indices.
 
+## Permission-check analysis: intraprocedural false positives
+
+The permission-check analysis is purely intraprocedural: calls drop the tracked field tags, so `assert!`s performed inside helper functions (or via patterns like config-table lookups, versioned wrappers, or witness types) are invisible to it. On the `mainnet_most_used` corpus this flags roughly 57% of permission-taking entrypoints, the large majority of which are believed to be false positives. See [permission_check_false_positives.md](permission_check_false_positives.md) for a triage of the common patterns and proposed refinements.
+
 ## Interprocedural analysis: return value join
 
 When a function has multiple return paths that return different formals, the value join collapses the information:

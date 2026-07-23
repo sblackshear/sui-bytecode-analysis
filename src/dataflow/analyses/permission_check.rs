@@ -182,8 +182,9 @@ fn resolve_trivial(state: &PermCheckState, t: &Trivial) -> (SetDomain<usize>, Se
 // ── Transfer function ───────────────────────────────────────────────────────
 
 struct PermCheck {
-    /// For each block label, `true` iff every path from that block reaches
-    /// `Abort` without ever reaching `Return`.
+    /// For each block label, `true` iff some path from that block reaches
+    /// `Abort` and no path reaches `Return` (i.e. every terminating path
+    /// aborts; paths that diverge without returning are ignored).
     aborts_always: BTreeMap<Label, bool>,
     /// For each permission-object formal index, the set of non-excluded
     /// fields of its type that must be read-and-asserted.
@@ -365,8 +366,10 @@ impl TransferFunctions for PermCheck {
 
 // ── Abort-sink precomputation ───────────────────────────────────────────────
 
-/// For each block, decide whether every path from that block reaches
-/// `Abort` without ever reaching `Return`.
+/// For each block, decide whether some path from that block reaches `Abort`
+/// while no path reaches `Return`. This treats a block as an abort sink if
+/// every *terminating* path aborts; a block that can also diverge (e.g. an
+/// infinite loop with no `Return`) is still classified as aborting.
 fn compute_aborts_always(func: &Function) -> BTreeMap<Label, bool> {
     let fallthrough = compute_fallthrough_map(func);
     let labels: Vec<Label> = func.basic_blocks.keys().copied().collect();
