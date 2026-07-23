@@ -4,7 +4,7 @@ A static analysis tool for Sui Move packages. Operates on compiled bytecode (`.m
 
 ## Static analyses
 
-The tool runs five analyses, each answering a different security question about a package.
+The tool runs six analyses, each answering a different security question about a package.
 
 ### Object metadata
 
@@ -72,6 +72,14 @@ The taint analysis tracks data flow from *sources* to *sinks* across the entire 
 A taint report means: there is a data-flow path from an untrusted input to one of these sensitive operations. Not every taint flow is a bug, but each one warrants manual review.
 
 The analysis is interprocedural by default, following call edges to see how taint propagates through helper functions.
+
+### Permission-check
+
+**Do entrypoints actually inspect the permission objects they take?**
+
+For every entrypoint (`public` or `entry` function) that takes a permission object (capability or hot potato) as a parameter, the permission-check analysis verifies that each field of that object is read and that the read value flows into the condition of an `assert!` on at least one path. Fields named `id` or `dummy_field` are excluded. A field that never reaches an abort-gating condition is reported as unchecked — a hint that the function may accept *any* instance of the capability type without inspecting its scope, tier, or other restrictions.
+
+The analysis is purely intraprocedural: calls drop the tracked field tags, so checks performed inside helper functions are not seen. This makes it noisy in practice — see [docs/permission_check_false_positives.md](docs/permission_check_false_positives.md) for a triage of false-positive patterns on mainnet and proposed refinements.
 
 ---
 
@@ -236,9 +244,9 @@ Batch-processes a corpus of packages to check for crashes and regressions. Runs 
 
 ```
 cargo run --release --bin validate-corpus -- \
-    [--corpus-root <PATH>] \
+    --corpus-root <PATH> \
     [--dataset <NAME>] \
-    [--analyses call-graphs,dataflow,entrypoints,object-metadata] \
+    [--analyses call-graphs,dataflow,entrypoints,object-metadata,permission-check] \
     [--generate] \
     [--output-dir <PATH>] \
     [--filter <PREFIX>] \
@@ -249,7 +257,7 @@ cargo run --release --bin validate-corpus -- \
 **Options:**
 - `--corpus-root` — Root of the packages directory (required; may also be set via the `SUI_PACKAGES_ROOT` environment variable)
 - `--dataset` — Dataset subdirectory (default: `mainnet_most_used`)
-- `--analyses` — Comma-separated list of analyses to run. Valid values: `call-graphs`, `dataflow`, `entrypoints`, `object-metadata`. Defaults to all four.
+- `--analyses` — Comma-separated list of analyses to run. Valid values: `call-graphs`, `dataflow`, `entrypoints`, `object-metadata`, `permission-check`. Defaults to all five.
 - `--generate` — Write extracted call graphs as `call_graph_generated.json` in each package directory. Requires `--analyses call-graphs`.
 - `--output-dir` — Alternate output directory when using `--generate`
 - `--filter` — Process only packages whose ID starts with this prefix (e.g. `0x00`)
@@ -261,6 +269,7 @@ cargo run --release --bin validate-corpus -- \
 - `dataflow` — Runs liveness, reaching-definitions, write-set, and (by default) taint analyses
 - `entrypoints` — Identifies all public/entry functions across each package
 - `object-metadata` — Discovers object types, ownership modes, singletons, and dynamic-field usage
+- `permission-check` — Checks that entrypoints taking permission objects (capabilities / hot potatoes) assert on their fields
 
 **Example:**
 
@@ -277,7 +286,7 @@ Reports how many packages in a corpus have their full transitive dependency clos
 
 ```
 cargo run --release --bin check-deps -- \
-    [--corpus-root <PATH>] \
+    --corpus-root <PATH> \
     [--dataset <NAME>] \
     [--filter <PREFIX>] \
     [--verbose]
