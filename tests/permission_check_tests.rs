@@ -243,6 +243,42 @@ fn branchy_is_clean_under_may_semantics() {
     );
 }
 
+// ── Capability destructor exemption ─────────────────────────────────────────
+
+#[test]
+fn cap_pure_destructor_is_clean() {
+    // A capability passed by value and unpacked purely to destroy it reads no
+    // field for authorization; destruction is unconditional, so it is exempt.
+    let report = run("cap_destroy", "destroy");
+    assert!(
+        report.is_clean(),
+        "expected pure destructor to be clean, got missing: {:?}",
+        missing_field_names(&report)
+    );
+}
+
+#[test]
+fn cap_authorize_then_destroy_flags_unchecked_field() {
+    // The capability is used for authorization (asserts `scope`) but never
+    // checks `secret` before destroying it — the destructor exemption must not
+    // hide the unchecked field.
+    let report = run("cap_destroy", "authorize_then_destroy");
+    assert_eq!(missing_field_names(&report), vec!["secret"]);
+}
+
+#[test]
+fn cap_rotation_destroys_input_is_clean() {
+    // Rotation destroys the input capability and mints a fresh replacement.
+    // Packing a new `AdminCap` must not defeat the destructor exemption for the
+    // genuinely-destroyed input, so `rotate` reports no missing fields.
+    let report = run("cap_destroy", "rotate");
+    assert!(
+        report.is_clean(),
+        "expected destroyed input to be exempt, got missing: {:?}",
+        missing_field_names(&report)
+    );
+}
+
 // ── Entrypoint-filtered driver ──────────────────────────────────────────────
 
 /// Run `analyze_entrypoints` once and return reports keyed by
