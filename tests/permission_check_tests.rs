@@ -403,6 +403,71 @@ fn interprocedural_sees_assert_in_callee() {
     );
 }
 
+// ── Diverging abort helpers ─────────────────────────────────────────────────
+
+/// Missing fields for `abort_helper_fn::<func_name>` under the interprocedural
+/// entrypoint driver.
+fn abort_helper_missing(func_name: &str) -> Vec<String> {
+    let reports = run_entrypoints();
+    let report = reports
+        .get(&("abort_helper_fn".to_string(), func_name.to_string()))
+        .unwrap_or_else(|| panic!("abort_helper_fn::{func_name} missing from entrypoint report"));
+    missing_field_names(report)
+}
+
+#[test]
+fn direct_assert_is_clean() {
+    // Baseline: the same check written with `assert!` is already recognised.
+    assert!(abort_helper_missing("consume_direct").is_empty());
+}
+
+#[test]
+fn abort_via_simple_helper_is_clean() {
+    // `if (paid != amount) { err_simple(); }` where `err_simple` is
+    // `fun err_simple() { abort 402 }`. The branch block ends in a *call*, not
+    // an `Abort`, so seeing this check requires knowing the callee diverges.
+    assert_eq!(
+        abort_helper_missing("consume_via_simple"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn abort_via_branchy_helper_is_clean() {
+    // The helper branches three ways internally but aborts on every path.
+    assert_eq!(
+        abort_helper_missing("consume_via_branchy"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn abort_via_looping_helper_is_clean() {
+    // The helper loops before aborting: no path reaches a `Return`.
+    assert_eq!(
+        abort_helper_missing("consume_via_loop"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn abort_via_transitive_helper_is_clean() {
+    // The helper diverges only because *it* calls a diverging helper.
+    // Divergence must propagate bottom-up through the call graph.
+    assert_eq!(
+        abort_helper_missing("consume_via_transitive"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn abort_via_conditional_helper_still_flags_field() {
+    // Negative control: `maybe_err` returns when its argument is false, so the
+    // branch is not an abort sink and the comparison gates nothing. Treating
+    // every abort-containing callee as diverging would wrongly clear this.
+    assert_eq!(abort_helper_missing("consume_via_maybe"), vec!["amount"]);
+}
+
 #[test]
 fn entrypoint_driver_skips_functions_without_permission_params() {
     // Every report produced by the driver must correspond to an entrypoint
