@@ -188,6 +188,10 @@ pub struct PermCheckState {
     /// Provenance that has flowed into an abort-gating condition on at least
     /// one path reaching this program point.
     pub asserted: SetDomain<Prov>,
+    /// Formal-parameter indices whose *whole-object* value flowed into an
+    /// `Unpack` (i.e. the object was destructured) on some path. Used to
+    /// recognise capability destructors, which need not assert their fields.
+    pub unpacked: SetDomain<usize>,
 }
 
 impl AbstractDomain for PermCheckState {
@@ -195,7 +199,8 @@ impl AbstractDomain for PermCheckState {
         let a = self.reg_prov.join(&other.reg_prov);
         let b = self.loc_prov.join(&other.loc_prov);
         let c = self.asserted.join(&other.asserted);
-        a.combine(b).combine(c)
+        let d = self.unpacked.join(&other.unpacked);
+        a.combine(b).combine(c).combine(d)
     }
 }
 
@@ -263,6 +268,14 @@ impl PermCheck<'_> {
                     Some(t) => resolve_prov(state, t),
                     None => SetDomain::default(),
                 };
+                // A whole permission-object formal flowing into an unpack means
+                // the object is being destructured (destroyed). Record it so a
+                // pure capability destructor can be exempted from the field rule.
+                for (p, sel) in base.iter() {
+                    if sel.is_none() {
+                        state.unpacked.insert(*p);
+                    }
+                }
                 let field_names: Vec<Symbol> = sref.struct_.fields.0.keys().copied().collect();
                 for (i, r) in lhs.iter().enumerate() {
                     let out = match field_names.get(i).copied() {
@@ -530,8 +543,10 @@ pub fn analyze(
     if perm_params.is_empty() {
         return FunctionReport::default();
     }
-    let asserted = run_asserts(func, param_types.len(), None);
-    build_report(perm_params, &asserted)
+    let state_map = run(func, param_types.len(), None);
+    let asserted = asserted_union(&state_map);
+    let unpacked = unpacked_union(&state_map);
+    build_report(perm_params, &asserted, perm_table, &unpacked)
 }
 
 /// Identify permission-object formals from a function's parameter types,
@@ -599,13 +614,17 @@ fn asserted_union(
     asserted
 }
 
-/// Run the analysis and return the may-union of asserted provenance.
-fn run_asserts(
-    func: &Function,
-    num_params: usize,
-    summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
-) -> SetDomain<Prov> {
-    asserted_union(&run(func, num_params, summaries))
+/// May-semantics union of the set of formals destructured by an `Unpack` over
+/// all program points.
+fn unpacked_union(
+    state_map: &crate::dataflow::analysis::StateMap<PermCheckState>,
+) -> SetDomain<usize> {
+    let mut unpacked: SetDomain<usize> = SetDomain::default();
+    for state in state_map.values() {
+        unpacked.join(&state.post.unpacked);
+        unpacked.join(&state.pre.unpacked);
+    }
+    unpacked
 }
 
 /// Compute the [`PermSummary`] for a function: which parameter selectors reach
@@ -650,17 +669,45 @@ fn compute_summary(
 
 /// Build a report: for each permission-object formal, the required fields whose
 /// value never flowed into an abort-gating condition.
+///
+/// Capability-destructor exemption: a capability passed by value and torn apart
+/// by `Unpack`, that plays no role in any abort condition, is being *destroyed*.
+/// Destruction is unconditional, so its fields need not be asserted — reporting
+/// them is a false positive. The exemption is deliberately narrow. It requires
+/// all of:
+/// - the formal is a `Capability` (hot potatoes enforce their invariant exactly
+///   at by-value consumption, so they are never exempted);
+/// - its whole-object value flowed into an `Unpack` (it is destructured);
+/// - it contributes nothing to any abort condition — if any provenance derived
+///   from the formal (a field *or* the whole object) reaches an assert, the
+///   capability is being used for authorization, so the normal field rule
+///   applies and unchecked fields are still flagged.
+///
+/// There is deliberately no "excludes unpack-then-repack" clause: a capability
+/// has the `key` ability, and the Sui verifier forbids reconstructing a `key`
+/// object from an unpacked `UID` (E01001, "invalid object construction"). The
+/// only reachable "unpack + pack the same type" shape is destroy-old + mint-fresh
+/// rotation, where the *input* is genuinely destroyed and must stay exempt.
 fn build_report(
     perm_params: Vec<(usize, PermissionTypeId, Vec<Symbol>)>,
     asserted: &SetDomain<Prov>,
+    perm_table: &PermissionObjectTable,
+    unpacked: &SetDomain<usize>,
 ) -> FunctionReport {
     let params = perm_params
         .into_iter()
         .map(|(idx, id, fields)| {
-            let missing: Vec<Symbol> = fields
-                .into_iter()
-                .filter(|f| !asserted.contains(&(idx, Some(*f))))
-                .collect();
+            let is_cap = perm_table.get(&id).copied() == Some(PermissionKind::Capability);
+            let destroyed = unpacked.contains(&idx);
+            let used_for_auth = asserted.iter().any(|(p, _)| *p == idx);
+            let missing: Vec<Symbol> = if is_cap && destroyed && !used_for_auth {
+                Vec::new()
+            } else {
+                fields
+                    .into_iter()
+                    .filter(|f| !asserted.contains(&(idx, Some(*f))))
+                    .collect()
+            };
             ParamReport {
                 param_idx: idx,
                 perm_type: id,
@@ -841,8 +888,13 @@ pub fn analyze_entrypoints(
         let Some(func) = find_stackless_function(bytecode, &func_id) else {
             continue;
         };
-        let asserted = run_asserts(func, param_types.len(), Some(&summaries));
-        reports.insert(func_id, build_report(perm_params, &asserted));
+        let state_map = run(func, param_types.len(), Some(&summaries));
+        let asserted = asserted_union(&state_map);
+        let unpacked = unpacked_union(&state_map);
+        reports.insert(
+            func_id,
+            build_report(perm_params, &asserted, perm_table, &unpacked),
+        );
     }
     Ok(reports)
 }
