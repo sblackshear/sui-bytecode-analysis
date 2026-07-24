@@ -63,6 +63,11 @@ struct Cli {
     /// Disable taint analysis (runs by default alongside dataflow)
     #[arg(long)]
     no_taint: bool,
+
+    /// Dump per-finding permission-check results as JSONL to this path
+    /// (one line per flagged entrypoint). Investigative aid for FP triage.
+    #[arg(long)]
+    dump_findings: Option<PathBuf>,
 }
 
 // ── Call-graph serde types ──────────────────────────────────────────────────
@@ -424,7 +429,22 @@ struct PermCheckStats {
     missing_fields: usize,
 }
 
-fn run_permission_check(modules: &[CompiledModule]) -> Result<PermCheckStats> {
+/// One flagged entrypoint, for `--dump-findings` triage output.
+#[derive(Serialize)]
+struct PermFinding {
+    package_id: String,
+    module: String,
+    function: String,
+    param_idx: usize,
+    perm_type: String,
+    missing_fields: Vec<String>,
+}
+
+fn run_permission_check(
+    modules: &[CompiledModule],
+    package_id: &str,
+    findings_out: Option<&std::sync::Mutex<Vec<PermFinding>>>,
+) -> Result<PermCheckStats> {
     let perm_table = permission_objects::analyze(modules);
     if perm_table.is_empty() {
         return Ok(PermCheckStats::default());
@@ -446,15 +466,37 @@ fn run_permission_check(modules: &[CompiledModule]) -> Result<PermCheckStats> {
         }
     };
 
-    let reports = permission_check::analyze_entrypoints(modules, &stackless, &perm_table)?;
+    let call_graph = CallGraph::from_model(&model);
+    let reports =
+        permission_check::analyze_entrypoints(modules, &stackless, &perm_table, &call_graph)?;
 
     let mut stats = PermCheckStats::default();
-    for report in reports.values() {
+    for (func_id, report) in &reports {
         stats.entrypoints_analyzed += 1;
         let missing: usize = report.params.iter().map(|p| p.missing_fields.len()).sum();
         if missing > 0 {
             stats.entrypoints_flagged += 1;
             stats.missing_fields += missing;
+            if let Some(out) = findings_out {
+                let mut guard = out.lock().unwrap();
+                for p in &report.params {
+                    if p.missing_fields.is_empty() {
+                        continue;
+                    }
+                    guard.push(PermFinding {
+                        package_id: package_id.to_string(),
+                        module: func_id.0.name.as_str().to_string(),
+                        function: func_id.1.as_str().to_string(),
+                        param_idx: p.param_idx,
+                        perm_type: p.perm_type.to_string(),
+                        missing_fields: p
+                            .missing_fields
+                            .iter()
+                            .map(|s| s.as_str().to_string())
+                            .collect(),
+                    });
+                }
+            }
         }
     }
     Ok(stats)
@@ -553,6 +595,9 @@ fn main() -> Result<()> {
     let output_dir = cli.output_dir.as_deref();
     let interprocedural = !cli.intraprocedural;
     let run_taint = !cli.no_taint;
+
+    let findings_collector: Option<std::sync::Mutex<Vec<PermFinding>>> =
+        cli.dump_findings.as_ref().map(|_| Default::default());
 
     packages.par_iter().for_each(|pkg| {
         let bytecode_dir = pkg.path.join("bytecode_modules");
@@ -704,7 +749,7 @@ fn main() -> Result<()> {
 
         // Permission-check analysis.
         if run_permission_check_analysis {
-            match run_permission_check(&modules) {
+            match run_permission_check(&modules, &pkg.package_id, findings_collector.as_ref()) {
                 Ok(stats) => {
                     pc_pass.fetch_add(1, Ordering::Relaxed);
                     pc_entrypoints_analyzed
@@ -764,6 +809,21 @@ fn main() -> Result<()> {
     });
 
     eprintln!();
+
+    if let (Some(path), Some(collector)) = (cli.dump_findings.as_ref(), findings_collector) {
+        let findings = collector.into_inner().unwrap();
+        let mut buf = String::new();
+        for f in &findings {
+            buf.push_str(&serde_json::to_string(f)?);
+            buf.push('\n');
+        }
+        fs::write(path, buf)?;
+        eprintln!(
+            "[permission-check] dumped {} findings to {}",
+            findings.len(),
+            path.display()
+        );
+    }
 
     let mut has_failures = false;
 
