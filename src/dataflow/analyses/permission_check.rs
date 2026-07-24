@@ -729,9 +729,14 @@ fn find_stackless_function<'a>(
 
 /// Build a map from `FunctionId` to parameter count for every function in the
 /// given compiled modules (own package plus dependencies).
+///
+/// Framework modules are included because `build_model` injects them, so the
+/// call graph and stackless bytecode contain framework functions too; without
+/// their param counts those functions would seed zero formals and produce empty
+/// summaries, missing asserts delegated to a framework helper.
 fn param_counts(modules: &[CompiledModule]) -> BTreeMap<FunctionId, usize> {
     let mut counts = BTreeMap::new();
-    for module in modules {
+    for module in modules.iter().chain(crate::dependency::framework_modules()) {
         let self_handle = module.self_handle();
         let addr = *module.address_identifier_at(self_handle.address);
         let module_name = Symbol::from(module.self_id().name().as_str());
