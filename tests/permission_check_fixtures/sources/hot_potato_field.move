@@ -18,4 +18,11 @@ module test_addr::hot_potato_field {
     public fun consume_unchecked(r: Receipt) {
         let Receipt { amount: _ } = r;
     }
+
+    /// Accessor that borrows the receipt (does not consume it). A borrowed hot
+    /// potato is being read, not discharged, so this is not a check site.
+    /// Expected: not flagged (excluded from the report).
+    public fun amount(r: &Receipt): u64 {
+        r.amount
+    }
 }

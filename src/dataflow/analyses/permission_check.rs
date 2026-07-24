@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Permission-object field-check analysis (intraprocedural, forward).
+//! Permission-object field-check analysis (interprocedural, forward).
 //!
 //! For every function that takes a permission object (capability or hot
 //! potato) as a parameter, every non-excluded field of that type should be
@@ -13,8 +13,25 @@
 //! its value into an abort-gating condition, the field is considered
 //! checked.
 //!
-//! Calls drop tags — this analysis is purely intraprocedural, and does not
-//! reason about helper functions that may internally assert.
+//! ## Interprocedural reasoning
+//!
+//! The analysis tracks the *provenance* of every value back to the formal
+//! parameter (and field) it derives from, using a selector: whole-object or
+//! a named field. When a value flows into an abort-gating condition, its
+//! provenance is recorded as "asserted".
+//!
+//! Each function gets a [`PermSummary`] recording, per parameter, which
+//! selectors (whole-object or named field) flow into an abort. Summaries are
+//! computed bottom-up over the call graph, so that when a caller forwards a
+//! permission object (or one of its fields) to a helper that asserts on it,
+//! the caller sees the field as checked. This eliminates the large class of
+//! false positives where the actual `assert!` lives in a helper (versioned
+//! wrappers, `assert_valid`-style checks, config-table lookups, script
+//! wrappers that delegate to a core function, etc.).
+//!
+//! The single-function [`analyze`] entry point still runs purely
+//! intraprocedurally (no summaries); [`analyze_entrypoints`] runs the full
+//! interprocedural pipeline.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,21 +45,26 @@ use move_stackless_bytecode_2::ast::{
 };
 use move_symbol_pool::Symbol;
 
-use crate::call_graph::FunctionId;
+use crate::call_graph::{CallGraph, FunctionId, TopologicalItem};
 use crate::dataflow::analysis::{
     DataflowAnalysis, TransferFunctions, block_successors, compute_fallthrough_map,
 };
 use crate::dataflow::domains::{AbstractDomain, JoinResult, MapDomain, SetDomain};
-use crate::permission_objects::{PermissionObjectTable, PermissionTypeId};
+use crate::permission_objects::{PermissionKind, PermissionObjectTable, PermissionTypeId};
 
 /// Field names that are excluded from the "must be read + asserted" rule.
 pub const EXCLUDED_FIELDS: &[&str] = &["id", "dummy_field"];
 
 // ── Report ──────────────────────────────────────────────────────────────────
 
-/// `(param_idx, field_name)` — identifies a specific field of a specific
-/// permission-object formal parameter.
-pub type FieldTag = (usize, Symbol);
+/// Selector into a formal parameter: either the whole parameter value, or one
+/// of its named fields.
+type Sel = Option<Symbol>;
+
+/// Provenance of a value: `(formal_index, selector)`. `(p, None)` means the
+/// value is (an alias of) the whole permission-object formal `p`; `(p,
+/// Some(f))` means it is the value of field `f` read out of formal `p`.
+type Prov = (usize, Sel);
 
 /// Per-function, per-parameter report of which permission-object fields
 /// were not verified to flow to an assert.
@@ -132,66 +154,83 @@ fn permission_type_of(
     }
 }
 
+// ── Summary ───────────────────────────────────────────────────────────────
+
+/// Per-function summary recording, for each parameter, which selectors flow
+/// into an abort-gating condition (directly or transitively via callees).
+///
+/// `param_asserts[j]` containing `None` means the *whole* value passed as
+/// parameter `j` reaches an abort condition (e.g. an `assert_eq`-style
+/// helper `fn check(a, b) { assert!(a == b) }`). Containing `Some(f)` means
+/// field `f` of the object passed as parameter `j` reaches an abort
+/// condition (e.g. `fn check(cap) { assert!(cap.scope == ...) }`).
+#[derive(Debug, Clone, Default)]
+pub struct PermSummary {
+    param_asserts: BTreeMap<usize, BTreeSet<Sel>>,
+    /// Provenance of each return position, expressed in terms of the callee's
+    /// own formals. Lets a caller that asserts on a value returned by this
+    /// function (e.g. `assert!(get_id(cap) == x)`) see the underlying field as
+    /// checked.
+    returns: Vec<SetDomain<Prov>>,
+}
+
 // ── Abstract state ──────────────────────────────────────────────────────────
 
-/// Per-register, per-local tracking of which permission-object formals are
-/// aliased, which fields have been read, and which field tags have flowed
-/// into an abort-gating condition.
+/// Provenance tracking: for each register/local, the set of formal-parameter
+/// selectors its value derives from, plus the set of selectors that have
+/// flowed into an abort-gating condition on some path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermCheckState {
-    /// Registers aliasing a permission-object formal (by reference or value).
-    pub reg_from_formal: MapDomain<usize, SetDomain<usize>>,
-    /// Locals aliasing a permission-object formal.
-    pub loc_from_formal: MapDomain<LocalId, SetDomain<usize>>,
-    /// Tags carried by each register: `(param_idx, field_name)` records
-    /// which permission-object fields contributed to this register's value.
-    pub reg_tags: MapDomain<usize, SetDomain<FieldTag>>,
-    /// Same for locals — set when tagged values are stored via `StoreLoc`.
-    pub loc_tags: MapDomain<LocalId, SetDomain<FieldTag>>,
-    /// Field tags that have flowed into an abort-gating condition on at
-    /// least one path reaching this program point.
-    pub asserted: SetDomain<FieldTag>,
+    /// Provenance carried by each register.
+    pub reg_prov: MapDomain<usize, SetDomain<Prov>>,
+    /// Provenance carried by each local.
+    pub loc_prov: MapDomain<LocalId, SetDomain<Prov>>,
+    /// Provenance that has flowed into an abort-gating condition on at least
+    /// one path reaching this program point.
+    pub asserted: SetDomain<Prov>,
 }
 
 impl AbstractDomain for PermCheckState {
     fn join(&mut self, other: &Self) -> JoinResult {
-        let a = self.reg_from_formal.join(&other.reg_from_formal);
-        let b = self.loc_from_formal.join(&other.loc_from_formal);
-        let c = self.reg_tags.join(&other.reg_tags);
-        let d = self.loc_tags.join(&other.loc_tags);
-        let e = self.asserted.join(&other.asserted);
-        a.combine(b).combine(c).combine(d).combine(e)
+        let a = self.reg_prov.join(&other.reg_prov);
+        let b = self.loc_prov.join(&other.loc_prov);
+        let c = self.asserted.join(&other.asserted);
+        a.combine(b).combine(c)
     }
 }
 
-fn resolve_trivial(state: &PermCheckState, t: &Trivial) -> (SetDomain<usize>, SetDomain<FieldTag>) {
+/// Provenance carried by a trivial operand (empty for immediates).
+fn resolve_prov(state: &PermCheckState, t: &Trivial) -> SetDomain<Prov> {
     match t {
-        Trivial::Register(r) => {
-            let f = state
-                .reg_from_formal
-                .get(&r.name)
-                .cloned()
-                .unwrap_or_default();
-            let g = state.reg_tags.get(&r.name).cloned().unwrap_or_default();
-            (f, g)
-        }
-        Trivial::Immediate(_) => (SetDomain::default(), SetDomain::default()),
+        Trivial::Register(r) => state.reg_prov.get(&r.name).cloned().unwrap_or_default(),
+        Trivial::Immediate(_) => SetDomain::default(),
     }
+}
+
+/// Project `base` provenance through a read of field `fname`. Whole-object
+/// provenance `(p, None)` becomes the field projection `(p, Some(fname))`.
+/// Provenance that is already a field projection is dropped (we do not track
+/// nested field paths).
+fn project_field(base: &SetDomain<Prov>, fname: Symbol) -> SetDomain<Prov> {
+    base.iter()
+        .filter(|(_, sel)| sel.is_none())
+        .map(|(p, _)| (*p, Some(fname)))
+        .collect()
 }
 
 // ── Transfer function ───────────────────────────────────────────────────────
 
-struct PermCheck {
+struct PermCheck<'a> {
     /// For each block label, `true` iff some path from that block reaches
     /// `Abort` and no path reaches `Return` (i.e. every terminating path
     /// aborts; paths that diverge without returning are ignored).
     aborts_always: BTreeMap<Label, bool>,
-    /// For each permission-object formal index, the set of non-excluded
-    /// fields of its type that must be read-and-asserted.
-    required: BTreeMap<usize, BTreeSet<Symbol>>,
+    /// Callee summaries for interprocedural assert propagation. `None` for the
+    /// intraprocedural single-function entry point.
+    summaries: Option<&'a BTreeMap<FunctionId, PermSummary>>,
 }
 
-impl PermCheck {
+impl PermCheck<'_> {
     fn handle_data_op(
         &self,
         state: &mut PermCheckState,
@@ -202,118 +241,140 @@ impl PermCheck {
         match op {
             DataOp::ImmBorrowField(fr) | DataOp::MutBorrowField(fr) => {
                 let Some(lhs_reg) = lhs.first() else { return };
-                let base_formals = match args.first() {
-                    Some(Trivial::Register(r)) => state
-                        .reg_from_formal
-                        .get(&r.name)
-                        .cloned()
-                        .unwrap_or_default(),
-                    _ => SetDomain::default(),
+                let base = match args.first() {
+                    Some(t) => resolve_prov(state, t),
+                    None => SetDomain::default(),
                 };
-                let field_name = fr.field.name;
-                let mut new_tags: SetDomain<FieldTag> = SetDomain::default();
-                for &p in base_formals.iter() {
-                    if let Some(required) = self.required.get(&p) {
-                        if required.contains(&field_name) {
-                            new_tags.insert((p, field_name));
-                        }
-                    }
-                }
-                state.reg_from_formal.insert(lhs_reg.name, base_formals);
-                state.reg_tags.insert(lhs_reg.name, new_tags);
+                let out = project_field(&base, fr.field.name);
+                state.reg_prov.insert(lhs_reg.name, out);
             }
 
-            DataOp::ReadRef => {
+            DataOp::ReadRef | DataOp::FreezeRef => {
                 let Some(lhs_reg) = lhs.first() else { return };
-                let (_, tags) = match args.first() {
-                    Some(t) => resolve_trivial(state, t),
-                    None => (SetDomain::default(), SetDomain::default()),
+                let prov = match args.first() {
+                    Some(t) => resolve_prov(state, t),
+                    None => SetDomain::default(),
                 };
-                state.reg_from_formal.remove(&lhs_reg.name);
-                state.reg_tags.insert(lhs_reg.name, tags);
-            }
-
-            DataOp::FreezeRef => {
-                let Some(lhs_reg) = lhs.first() else { return };
-                let (formals, tags) = match args.first() {
-                    Some(t) => resolve_trivial(state, t),
-                    None => (SetDomain::default(), SetDomain::default()),
-                };
-                state.reg_from_formal.insert(lhs_reg.name, formals);
-                state.reg_tags.insert(lhs_reg.name, tags);
+                state.reg_prov.insert(lhs_reg.name, prov);
             }
 
             DataOp::Unpack(sref) => {
-                let base_formals = match args.first() {
-                    Some(Trivial::Register(r)) => state
-                        .reg_from_formal
-                        .get(&r.name)
-                        .cloned()
-                        .unwrap_or_default(),
-                    _ => SetDomain::default(),
+                let base = match args.first() {
+                    Some(t) => resolve_prov(state, t),
+                    None => SetDomain::default(),
                 };
                 let field_names: Vec<Symbol> = sref.struct_.fields.0.keys().copied().collect();
                 for (i, r) in lhs.iter().enumerate() {
-                    let mut tags: SetDomain<FieldTag> = SetDomain::default();
-                    if let Some(fname) = field_names.get(i).copied() {
-                        for &p in base_formals.iter() {
-                            if let Some(req) = self.required.get(&p) {
-                                if req.contains(&fname) {
-                                    tags.insert((p, fname));
-                                }
-                            }
-                        }
-                    }
-                    state.reg_from_formal.remove(&r.name);
-                    state.reg_tags.insert(r.name, tags);
+                    let out = match field_names.get(i).copied() {
+                        Some(fname) => project_field(&base, fname),
+                        None => SetDomain::default(),
+                    };
+                    state.reg_prov.insert(r.name, out);
                 }
             }
 
-            // Pack, Vec*, variant ops: conservatively untagged output.
+            // Pack, Vec*, variant ops: conservatively untracked output.
             _ => {
                 for r in lhs {
-                    state.reg_from_formal.remove(&r.name);
-                    state.reg_tags.remove(&r.name);
+                    state.reg_prov.remove(&r.name);
+                }
+            }
+        }
+    }
+
+    /// Apply a callee summary's asserted selectors at a call site, given the
+    /// provenance of each argument.
+    fn apply_summary(
+        &self,
+        asserted: &mut SetDomain<Prov>,
+        summary: &PermSummary,
+        arg_provs: &[SetDomain<Prov>],
+    ) {
+        for (j, sels) in &summary.param_asserts {
+            let Some(arg_prov) = arg_provs.get(*j) else {
+                continue;
+            };
+            for sel in sels {
+                match sel {
+                    // Whole arg value flows to an assert in the callee: every
+                    // provenance element of the argument is asserted.
+                    None => {
+                        for pv in arg_prov.iter() {
+                            asserted.insert(*pv);
+                        }
+                    }
+                    // Field `fname` of the object passed as arg `j` is
+                    // asserted in the callee: mark it for each whole-object
+                    // formal the argument aliases.
+                    Some(fname) => {
+                        for (p, s) in arg_prov.iter() {
+                            if s.is_none() {
+                                asserted.insert((*p, Some(*fname)));
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-impl TransferFunctions for PermCheck {
+/// Translate a callee's return-position provenance into caller provenance,
+/// using the provenance of the call's arguments. A callee return of whole
+/// formal `j` becomes whatever the caller passed as arg `j`; a return of field
+/// `f` of formal `j` becomes that field projected out of arg `j`.
+fn translate_return(
+    callee_ret: &SetDomain<Prov>,
+    arg_provs: &[SetDomain<Prov>],
+) -> SetDomain<Prov> {
+    let mut out: SetDomain<Prov> = SetDomain::default();
+    for (j, sel) in callee_ret.iter() {
+        let Some(arg_prov) = arg_provs.get(*j) else {
+            continue;
+        };
+        match sel {
+            None => {
+                for pv in arg_prov.iter() {
+                    out.insert(*pv);
+                }
+            }
+            Some(f) => {
+                out.join(&project_field(arg_prov, *f));
+            }
+        }
+    }
+    out
+}
+
+impl TransferFunctions for PermCheck<'_> {
     type State = PermCheckState;
     const BACKWARD: bool = false;
 
     fn execute(&self, state: &mut Self::State, instr: &Instruction, _idx: usize) {
         match instr {
             Instruction::StoreLoc { loc, value } => {
-                let (formals, tags) = resolve_trivial(state, value);
-                state.loc_from_formal.insert(*loc, formals);
-                state.loc_tags.insert(*loc, tags);
+                let prov = resolve_prov(state, value);
+                state.loc_prov.insert(*loc, prov);
             }
 
             Instruction::AssignReg { lhs, rhs } => match rhs {
                 RValue::Local { op: _, arg } => {
-                    let formals = state.loc_from_formal.get(arg).cloned().unwrap_or_default();
-                    let tags = state.loc_tags.get(arg).cloned().unwrap_or_default();
+                    let prov = state.loc_prov.get(arg).cloned().unwrap_or_default();
                     for r in lhs {
-                        state.reg_from_formal.insert(r.name, formals.clone());
-                        state.reg_tags.insert(r.name, tags.clone());
+                        state.reg_prov.insert(r.name, prov.clone());
                     }
                 }
 
                 RValue::Trivial(t) => {
-                    let (formals, tags) = resolve_trivial(state, t);
+                    let prov = resolve_prov(state, t);
                     for r in lhs {
-                        state.reg_from_formal.insert(r.name, formals.clone());
-                        state.reg_tags.insert(r.name, tags.clone());
+                        state.reg_prov.insert(r.name, prov.clone());
                     }
                 }
 
                 RValue::Constant(_) => {
                     for r in lhs {
-                        state.reg_from_formal.remove(&r.name);
-                        state.reg_tags.remove(&r.name);
+                        state.reg_prov.remove(&r.name);
                     }
                 }
 
@@ -322,28 +383,47 @@ impl TransferFunctions for PermCheck {
                 }
 
                 RValue::Primitive { op: _, args } => {
-                    let mut combined: SetDomain<FieldTag> = SetDomain::default();
+                    let mut combined: SetDomain<Prov> = SetDomain::default();
                     for a in args {
-                        let (_, tags) = resolve_trivial(state, a);
-                        combined.join(&tags);
+                        combined.join(&resolve_prov(state, a));
                     }
                     for r in lhs {
-                        state.reg_from_formal.remove(&r.name);
-                        state.reg_tags.insert(r.name, combined.clone());
+                        state.reg_prov.insert(r.name, combined.clone());
                     }
                 }
 
-                RValue::Call { .. } => {
-                    for r in lhs {
-                        state.reg_from_formal.remove(&r.name);
-                        state.reg_tags.remove(&r.name);
+                RValue::Call { target, args } => {
+                    // Interprocedural: propagate the callee's asserted selectors
+                    // and translate its return provenance back to the caller.
+                    let mut handled = false;
+                    if let Some(summaries) = self.summaries {
+                        let callee_id: FunctionId = (target.0.clone(), target.1);
+                        if let Some(summary) = summaries.get(&callee_id) {
+                            let arg_provs: Vec<SetDomain<Prov>> =
+                                args.iter().map(|a| resolve_prov(state, a)).collect();
+                            self.apply_summary(&mut state.asserted, summary, &arg_provs);
+                            for (k, r) in lhs.iter().enumerate() {
+                                let out = summary
+                                    .returns
+                                    .get(k)
+                                    .map(|rp| translate_return(rp, &arg_provs))
+                                    .unwrap_or_default();
+                                state.reg_prov.insert(r.name, out);
+                            }
+                            handled = true;
+                        }
+                    }
+                    if !handled {
+                        // Native/unknown callee: return values untracked.
+                        for r in lhs {
+                            state.reg_prov.remove(&r.name);
+                        }
                     }
                 }
             },
 
             Instruction::Drop(reg) => {
-                state.reg_from_formal.remove(&reg.name);
-                state.reg_tags.remove(&reg.name);
+                state.reg_prov.remove(&reg.name);
             }
 
             Instruction::JumpIf {
@@ -354,8 +434,8 @@ impl TransferFunctions for PermCheck {
                 let then_a = self.aborts_always.get(then_label).copied().unwrap_or(false);
                 let else_a = self.aborts_always.get(else_label).copied().unwrap_or(false);
                 if then_a || else_a {
-                    let (_, tags) = resolve_trivial(state, condition);
-                    state.asserted.join(&tags);
+                    let cond_prov = resolve_prov(state, condition);
+                    state.asserted.join(&cond_prov);
                 }
             }
 
@@ -446,53 +526,140 @@ pub fn analyze(
     perm_table: &PermissionObjectTable,
     perm_fields: &BTreeMap<PermissionTypeId, Vec<Symbol>>,
 ) -> FunctionReport {
-    // Identify permission-object formals.
-    let mut perm_params: Vec<(usize, PermissionTypeId, Vec<Symbol>)> = Vec::new();
+    let perm_params = perm_object_formals(param_types, perm_table, perm_fields);
+    if perm_params.is_empty() {
+        return FunctionReport::default();
+    }
+    let asserted = run_asserts(func, param_types.len(), None);
+    build_report(perm_params, &asserted)
+}
+
+/// Identify permission-object formals from a function's parameter types,
+/// returning `(param_idx, perm_type, required_fields)` for each.
+fn perm_object_formals(
+    param_types: &[norm::Type<Symbol>],
+    perm_table: &PermissionObjectTable,
+    perm_fields: &BTreeMap<PermissionTypeId, Vec<Symbol>>,
+) -> Vec<(usize, PermissionTypeId, Vec<Symbol>)> {
+    let mut perm_params = Vec::new();
     for (idx, ty) in param_types.iter().enumerate() {
         if let Some(id) = permission_type_of(ty, perm_table) {
+            // A hot potato enforces its invariant when it is *consumed*
+            // (passed by value and unpacked). A function that takes it by
+            // reference (`&Potato` / `&mut Potato`) is reading or mutating it,
+            // not discharging it — accessor and parsing helpers are not check
+            // sites. Capabilities are the opposite: they authorize precisely by
+            // being held by immutable reference, so they are always in scope.
+            let by_ref = matches!(ty, norm::Type::Reference(..));
+            if by_ref && perm_table.get(&id).copied() == Some(PermissionKind::HotPotato) {
+                continue;
+            }
             if let Some(fields) = perm_fields.get(&id) {
                 perm_params.push((idx, id, fields.clone()));
             }
         }
     }
-    if perm_params.is_empty() {
-        return FunctionReport::default();
-    }
+    perm_params
+}
 
-    let required: BTreeMap<usize, BTreeSet<Symbol>> = perm_params
-        .iter()
-        .map(|(idx, _, fields)| (*idx, fields.iter().copied().collect()))
-        .collect();
-
+/// Run the forward provenance analysis over `func`, returning the per-block
+/// state map.
+///
+/// `num_params` seeds each formal's local with whole-object provenance.
+/// `summaries`, when present, enables interprocedural propagation.
+fn run(
+    func: &Function,
+    num_params: usize,
+    summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
+) -> crate::dataflow::analysis::StateMap<PermCheckState> {
     let aborts_always = compute_aborts_always(func);
 
-    // Initial state: each permission-object formal's local aliases itself.
+    // Initial state: every formal's local aliases the whole formal value.
     let mut initial = PermCheckState::default();
-    for (idx, _, _) in &perm_params {
-        initial
-            .loc_from_formal
-            .insert(*idx, SetDomain::singleton(*idx));
+    for j in 0..num_params {
+        initial.loc_prov.insert(j, SetDomain::singleton((j, None)));
     }
 
     let transfer = PermCheck {
         aborts_always,
-        required,
+        summaries,
     };
-    let state_map = transfer.analyze(initial, func);
+    transfer.analyze(initial, func)
+}
 
-    // May-semantics: union the asserted set over every program point.
-    let mut final_asserted: SetDomain<FieldTag> = SetDomain::default();
+/// May-semantics union of the `asserted` provenance set over all program points.
+fn asserted_union(
+    state_map: &crate::dataflow::analysis::StateMap<PermCheckState>,
+) -> SetDomain<Prov> {
+    let mut asserted: SetDomain<Prov> = SetDomain::default();
     for state in state_map.values() {
-        final_asserted.join(&state.post.asserted);
-        final_asserted.join(&state.pre.asserted);
+        asserted.join(&state.post.asserted);
+        asserted.join(&state.pre.asserted);
+    }
+    asserted
+}
+
+/// Run the analysis and return the may-union of asserted provenance.
+fn run_asserts(
+    func: &Function,
+    num_params: usize,
+    summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
+) -> SetDomain<Prov> {
+    asserted_union(&run(func, num_params, summaries))
+}
+
+/// Compute the [`PermSummary`] for a function: which parameter selectors reach
+/// an abort, and the provenance of each return position.
+fn compute_summary(
+    func: &Function,
+    num_params: usize,
+    summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
+) -> PermSummary {
+    let state_map = run(func, num_params, summaries);
+
+    let asserted = asserted_union(&state_map);
+    let mut param_asserts: BTreeMap<usize, BTreeSet<Sel>> = BTreeMap::new();
+    for (p, sel) in asserted.iter() {
+        param_asserts.entry(*p).or_default().insert(*sel);
     }
 
+    // Return-position provenance: at each block that ends in `Return`, resolve
+    // the provenance of each returned operand from that block's post-state.
+    let mut returns: Vec<SetDomain<Prov>> = Vec::new();
+    for (label, block) in &func.basic_blocks {
+        let Some(Instruction::Return(operands)) = block.instructions.last() else {
+            continue;
+        };
+        let Some(bs) = state_map.get(label) else {
+            continue;
+        };
+        for (k, t) in operands.iter().enumerate() {
+            if returns.len() <= k {
+                returns.resize(k + 1, SetDomain::default());
+            }
+            let p = resolve_prov(&bs.post, t);
+            returns[k].join(&p);
+        }
+    }
+
+    PermSummary {
+        param_asserts,
+        returns,
+    }
+}
+
+/// Build a report: for each permission-object formal, the required fields whose
+/// value never flowed into an abort-gating condition.
+fn build_report(
+    perm_params: Vec<(usize, PermissionTypeId, Vec<Symbol>)>,
+    asserted: &SetDomain<Prov>,
+) -> FunctionReport {
     let params = perm_params
         .into_iter()
         .map(|(idx, id, fields)| {
             let missing: Vec<Symbol> = fields
                 .into_iter()
-                .filter(|f| !final_asserted.contains(&(idx, *f)))
+                .filter(|f| !asserted.contains(&(idx, Some(*f))))
                 .collect();
             ParamReport {
                 param_idx: idx,
@@ -560,19 +727,97 @@ fn find_stackless_function<'a>(
     None
 }
 
+/// Build a map from `FunctionId` to parameter count for every function in the
+/// given compiled modules (own package plus dependencies).
+fn param_counts(modules: &[CompiledModule]) -> BTreeMap<FunctionId, usize> {
+    let mut counts = BTreeMap::new();
+    for module in modules {
+        let self_handle = module.self_handle();
+        let addr = *module.address_identifier_at(self_handle.address);
+        let module_name = Symbol::from(module.self_id().name().as_str());
+        for fdef in module.function_defs() {
+            let handle = module.function_handle_at(fdef.function);
+            let func_name = Symbol::from(module.identifier_at(handle.name).as_str());
+            let sig = module.signature_at(handle.parameters);
+            let module_id = norm::ModuleId {
+                address: addr,
+                name: module_name,
+            };
+            counts.insert((module_id, func_name), sig.0.len());
+        }
+    }
+    counts
+}
+
+/// Compute interprocedural summaries for every function with a body, in
+/// bottom-up (topological) call-graph order, so a callee's summary is
+/// available when its callers are analyzed.
+///
+/// For mutually recursive SCCs, intra-SCC calls fall back to conservative
+/// handling (the callee summary isn't available yet). This is a known
+/// precision limitation shared with the interprocedural write-set analysis.
+fn compute_summaries(
+    bytecode: &StacklessBytecode,
+    call_graph: &CallGraph,
+    counts: &BTreeMap<FunctionId, usize>,
+) -> BTreeMap<FunctionId, PermSummary> {
+    // FunctionId → function body (only functions with basic blocks).
+    let mut func_lookup: BTreeMap<FunctionId, &Function> = BTreeMap::new();
+    for pkg in &bytecode.packages {
+        for (module_name, module) in &pkg.modules {
+            for (func_name, func) in &module.functions {
+                if func.basic_blocks.is_empty() {
+                    continue;
+                }
+                let module_id = norm::ModuleId {
+                    address: pkg.address,
+                    name: *module_name,
+                };
+                func_lookup.insert((module_id, *func_name), func);
+            }
+        }
+    }
+
+    let mut summaries: BTreeMap<FunctionId, PermSummary> = BTreeMap::new();
+    for item in call_graph.topological_order() {
+        let ids: Vec<FunctionId> = match item {
+            TopologicalItem::Single(f) => vec![f],
+            TopologicalItem::Recursive(scc) => scc.functions,
+        };
+        for func_id in ids {
+            let Some(func) = func_lookup.get(&func_id) else {
+                continue;
+            };
+            let num_params = counts.get(&func_id).copied().unwrap_or(0);
+            let summary = compute_summary(func, num_params, Some(&summaries));
+            summaries.insert(func_id, summary);
+        }
+    }
+    summaries
+}
+
 /// Run the permission-check analysis on every entrypoint (public or `entry`)
 /// that takes at least one permission-object parameter.
 ///
-/// Non-entrypoints (private, `public(package)` / friend) are skipped — the
-/// assumption is that callers from within the same package have already
-/// established whatever invariants the function relies on. Functions with no
-/// permission-object parameter are skipped (absent from the result).
+/// The analysis is interprocedural: callee summaries (computed bottom-up over
+/// `call_graph`) let it see `assert!`s performed inside helper functions the
+/// entrypoint delegates to.
+///
+/// Non-entrypoints (private, `public(package)` / friend) are skipped from the
+/// *report* — the assumption is that callers from within the same package have
+/// already established whatever invariants the function relies on — but their
+/// summaries are still computed so entrypoints that call them benefit. Functions
+/// with no permission-object parameter are skipped (absent from the result).
 pub fn analyze_entrypoints(
     modules: &[CompiledModule],
     bytecode: &StacklessBytecode,
     perm_table: &PermissionObjectTable,
+    call_graph: &CallGraph,
 ) -> Result<BTreeMap<FunctionId, FunctionReport>> {
     let perm_fields = collect_permission_fields(modules, perm_table);
+    let counts = param_counts(modules);
+    let summaries = compute_summaries(bytecode, call_graph, &counts);
+
     let entrypoint_map = crate::entrypoints::analyze(modules)?;
     let entrypoints = crate::entrypoints::all_entrypoints(&entrypoint_map);
 
@@ -584,17 +829,15 @@ pub fn analyze_entrypoints(
         let Some(param_types) = resolve_param_types(compiled, func_id.1.as_str()) else {
             continue;
         };
-        if !param_types
-            .iter()
-            .any(|ty| permission_type_of(ty, perm_table).is_some())
-        {
+        let perm_params = perm_object_formals(&param_types, perm_table, &perm_fields);
+        if perm_params.is_empty() {
             continue;
         }
         let Some(func) = find_stackless_function(bytecode, &func_id) else {
             continue;
         };
-        let report = analyze(func, &param_types, perm_table, &perm_fields);
-        reports.insert(func_id, report);
+        let asserted = run_asserts(func, param_types.len(), Some(&summaries));
+        reports.insert(func_id, build_report(perm_params, &asserted));
     }
     Ok(reports)
 }

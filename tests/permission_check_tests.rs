@@ -249,10 +249,14 @@ fn branchy_is_clean_under_may_semantics() {
 /// `(module_name, func_name)` so tests can assert against friendly names.
 fn run_entrypoints() -> std::collections::BTreeMap<(String, String), FunctionReport> {
     let modules = compile_fixture();
-    let bytecode = to_stackless(modules.clone());
+    let (model, bytecode) =
+        move_stackless_bytecode_2::from_compiled_modules(modules.clone(), false)
+            .expect("translation failed");
+    let call_graph = sui_bytecode_analysis::call_graph::CallGraph::from_model(&model);
     let perm_table = permission_objects::analyze(&modules);
-    let reports = permission_check::analyze_entrypoints(&modules, &bytecode, &perm_table)
-        .expect("analyze_entrypoints failed");
+    let reports =
+        permission_check::analyze_entrypoints(&modules, &bytecode, &perm_table, &call_graph)
+            .expect("analyze_entrypoints failed");
     reports
         .into_iter()
         .map(|(fid, report)| {
@@ -322,6 +326,43 @@ fn entrypoint_report_marks_clean_public_fn_as_clean() {
     assert!(
         report.is_clean(),
         "expected clean, got missing: {:?}",
+        missing_field_names(report)
+    );
+}
+
+#[test]
+fn hot_potato_borrow_accessor_is_not_a_check_site() {
+    // A hot potato passed by immutable reference is being read, not consumed,
+    // so an accessor like `amount(r: &Receipt)` is exempt from the report.
+    let reports = run_entrypoints();
+    assert!(
+        !reports.contains_key(&("hot_potato_field".to_string(), "amount".to_string())),
+        "by-ref hot-potato accessor should be excluded from the report"
+    );
+    // The by-value consume site is still analyzed and flagged.
+    let report = reports
+        .get(&(
+            "hot_potato_field".to_string(),
+            "consume_unchecked".to_string(),
+        ))
+        .expect("consume_unchecked missing from entrypoint report");
+    assert_eq!(missing_field_names(report), vec!["amount"]);
+}
+
+#[test]
+fn interprocedural_sees_assert_in_callee() {
+    // `assert_helper::use_cap` delegates the field check to the `check`
+    // helper. The single-function `analyze` reports this as a false positive
+    // (see `assert_in_callee_is_a_known_false_positive`), but the
+    // interprocedural entrypoint driver propagates the callee's assert and
+    // marks `scope` as checked.
+    let reports = run_entrypoints();
+    let report = reports
+        .get(&("assert_helper".to_string(), "use_cap".to_string()))
+        .expect("assert_helper::use_cap missing from entrypoint report");
+    assert!(
+        report.is_clean(),
+        "expected interprocedural analysis to see the callee assert, got missing: {:?}",
         missing_field_names(report)
     );
 }

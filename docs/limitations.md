@@ -48,9 +48,16 @@ When the limit is hit, the analysis returns results based on the state computed 
 
 The proper fix is to add widening to the taint trie (e.g., collapsing access paths with distinct dynamic-field keys into a wildcard after a threshold), matching what the write-set trie already does for vector indices.
 
-## Permission-check analysis: intraprocedural false positives
+## Permission-check analysis: residual false positives
 
-The permission-check analysis is purely intraprocedural: calls drop the tracked field tags, so `assert!`s performed inside helper functions (or via patterns like config-table lookups, versioned wrappers, or witness types) are invisible to it. On the `mainnet_most_used` corpus this flags roughly 57% of permission-taking entrypoints (25,872 of 45,318), the large majority of which are believed to be false positives from those patterns. Making the analysis interprocedural (or whitelisting known-assert helpers) would cut the noise substantially.
+The permission-check analysis is interprocedural (see the README for the model). It tracks the provenance of each value back to the formal (and field) it derives from, computes a bottom-up per-function summary of which parameter fields flow into an abort, and propagates both the assert selectors and the return-value provenance of callees. It also scopes hot-potato checks to by-value consumption sites. On the `mainnet_most_used` corpus these changes cut the flag rate from ~57% of permission-taking entrypoints (25,872 of 45,318) to ~40% (13,584 of 34,350). The reduction in the denominator is the by-value scoping correctly excluding accessor helpers that borrow a hot potato without discharging it.
+
+The residual flags are dominated by a *definitional* limitation rather than analysis imprecision: the rule requires **every** non-excluded field to flow into an `assert!`, but many fields are data that no correct code asserts. Two large classes:
+
+- **Verified-data hot potatoes.** A Wormhole `VAA` (or a governance message / price attestation) is a linear value proving that a guardian-signature check already happened. Its consumption site *extracts* fields (`payload`, `sequence`, `digest`, `timestamp`, …) rather than re-asserting them, so those fields are correctly reported as "not asserted" yet are not a real defect.
+- **Possession capabilities.** An `AdminCap` whose fields are sub-capability IDs, config values, or delays authorizes by possession; the function reads those fields and uses them without asserting. Whether such a field *should* be a checked scope is exactly the judgment the analysis surfaces for a human, so these are not suppressed.
+
+Narrowing the rule to only "identity/scoping" fields (e.g. `ID`/`address`) would remove most of these, but it would also silence real checks on non-identity fields — most notably the flash-loan pattern where a `Receipt`'s `amount` must equal the repaid balance — so it is deliberately *not* done.
 
 ## Interprocedural analysis: return value join
 

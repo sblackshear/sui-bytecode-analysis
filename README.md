@@ -79,7 +79,7 @@ The analysis is interprocedural by default, following call edges to see how tain
 
 For every entrypoint (`public` or `entry` function) that takes a permission object (capability or hot potato) as a parameter, the permission-check analysis verifies that each field of that object is read and that the read value flows into the condition of an `assert!` on at least one path. Fields named `id` or `dummy_field` are excluded. A field that never reaches an abort-gating condition is reported as unchecked — a hint that the function may accept *any* instance of the capability type without inspecting its scope, tier, or other restrictions.
 
-The analysis is purely intraprocedural: calls drop the tracked field tags, so checks performed inside helper functions are not seen. This makes it noisy in practice — on mainnet, most flags come from patterns like helper-function asserts and config-table lookups rather than genuinely unchecked capabilities (see `docs/limitations.md`).
+The analysis is **interprocedural**: it tracks the provenance of each value back to the formal parameter (and field) it derives from, and computes a per-function summary (bottom-up over the call graph) of which parameter fields flow into an abort. This lets it see checks performed inside helper functions — whether the entrypoint forwards the whole permission object to an asserting helper (versioned wrappers, `assert_valid`-style checks, config-table lookups, script wrappers) or asserts on a value returned by a field accessor (`assert!(cap.get_id() == obj.id)`). Hot potatoes are scoped to their **consumption** (by-value) sites: a function that takes one by reference is reading or parsing it, not discharging it, so accessor helpers are not treated as check sites. Remaining flags are dominated by data-carrying fields that no code asserts by design (e.g. the payload of a signature-verified Wormhole VAA) rather than genuinely unchecked capabilities (see `docs/limitations.md`).
 
 ---
 
@@ -263,6 +263,7 @@ cargo run --release --bin validate-corpus -- \
 - `--filter` — Process only packages whose ID starts with this prefix (e.g. `0x00`)
 - `--intraprocedural` — Use per-function write-set analysis instead of the default interprocedural
 - `--no-taint` — Skip taint analysis (which runs by default alongside `dataflow`)
+- `--dump-findings` — Write per-finding permission-check results as JSONL to the given path (one line per flagged entrypoint); a triage aid for inspecting false positives
 
 **Analyses:**
 - `call-graphs` — Extracts per-module call graphs and compares against `call_graph.json` reference files if present
