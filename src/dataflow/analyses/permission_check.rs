@@ -29,6 +29,11 @@
 //! wrappers, `assert_valid`-style checks, config-table lookups, script
 //! wrappers that delegate to a core function, etc.).
 //!
+//! Summaries also record whether a function *diverges* (never returns). This
+//! recognises the common `if (cond) { err_helper() }` idiom, where the abort is
+//! factored into a no-return helper so the branch block ends in a call rather
+//! than an `Abort` terminator.
+//!
 //! The single-function [`analyze`] entry point still runs purely
 //! intraprocedurally (no summaries); [`analyze_entrypoints`] runs the full
 //! interprocedural pipeline.
@@ -172,6 +177,16 @@ pub struct PermSummary {
     /// function (e.g. `assert!(get_id(cap) == x)`) see the underlying field as
     /// checked.
     returns: Vec<SetDomain<Prov>>,
+    /// True if the function never returns normally: it can reach an `Abort` and
+    /// no path reaches a `Return`.
+    ///
+    /// Move packages very commonly factor error raising into a no-return helper
+    /// (`fun err_bad_version() { abort EBadVersion }`) and write checks as
+    /// `if (cond) { err_bad_version() }`. The branch block then ends in a *call*
+    /// rather than an `Abort` terminator, and control formally falls through to
+    /// the join block, so without this flag the branch is not recognised as an
+    /// abort sink and the condition's provenance is never marked asserted.
+    diverges: bool,
 }
 
 // ── Abstract state ──────────────────────────────────────────────────────────
@@ -459,23 +474,67 @@ impl TransferFunctions for PermCheck<'_> {
 
 // ── Abort-sink precomputation ───────────────────────────────────────────────
 
+/// True if `instructions` contains a call to a callee whose summary says it
+/// never returns. Control cannot flow past such a call, so the enclosing block
+/// is an abort sink regardless of how it is terminated.
+fn calls_diverging_callee(
+    instructions: &[Instruction],
+    summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
+) -> bool {
+    let Some(summaries) = summaries else {
+        return false;
+    };
+    instructions.iter().any(|instr| {
+        let Instruction::AssignReg {
+            rhs: RValue::Call { target, .. },
+            ..
+        } = instr
+        else {
+            return false;
+        };
+        summaries
+            .get(&(target.0, target.1))
+            .is_some_and(|s| s.diverges)
+    })
+}
+
 /// For each block, decide whether some path from that block reaches `Abort`
 /// while no path reaches `Return`. This treats a block as an abort sink if
 /// every *terminating* path aborts; a block that can also diverge (e.g. an
 /// infinite loop with no `Return`) is still classified as aborting.
-fn compute_aborts_always(func: &Function) -> BTreeMap<Label, bool> {
+///
+/// A block containing a call to a diverging callee (see [`PermSummary::diverges`])
+/// is itself treated as an abort sink with no successors: the instructions after
+/// the call, and the block's nominal successors, are unreachable.
+fn compute_aborts_always(
+    func: &Function,
+    summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
+) -> BTreeMap<Label, bool> {
     let fallthrough = compute_fallthrough_map(func);
     let labels: Vec<Label> = func.basic_blocks.keys().copied().collect();
 
+    let diverging: BTreeSet<Label> = func
+        .basic_blocks
+        .iter()
+        .filter(|(_, b)| calls_diverging_callee(&b.instructions, summaries))
+        .map(|(&l, _)| l)
+        .collect();
+
     let mut succs: BTreeMap<Label, Vec<Label>> = BTreeMap::new();
     for (&l, b) in &func.basic_blocks {
-        succs.insert(l, block_successors(b, fallthrough.get(&l).copied()));
+        let s = if diverging.contains(&l) {
+            Vec::new()
+        } else {
+            block_successors(b, fallthrough.get(&l).copied())
+        };
+        succs.insert(l, s);
     }
 
     // reaches_return[l] = some path from l reaches Return.
     let mut reaches_return: BTreeMap<Label, bool> = BTreeMap::new();
     for (&l, b) in &func.basic_blocks {
-        let is_ret = matches!(b.instructions.last(), Some(Instruction::Return(_)));
+        let is_ret = matches!(b.instructions.last(), Some(Instruction::Return(_)))
+            && !diverging.contains(&l);
         reaches_return.insert(l, is_ret);
     }
     loop {
@@ -500,7 +559,8 @@ fn compute_aborts_always(func: &Function) -> BTreeMap<Label, bool> {
     // reaches_abort[l] = some path from l reaches Abort.
     let mut reaches_abort: BTreeMap<Label, bool> = BTreeMap::new();
     for (&l, b) in &func.basic_blocks {
-        let is_abort = matches!(b.instructions.last(), Some(Instruction::Abort(_)));
+        let is_abort =
+            matches!(b.instructions.last(), Some(Instruction::Abort(_))) || diverging.contains(&l);
         reaches_abort.insert(l, is_abort);
     }
     loop {
@@ -543,7 +603,7 @@ pub fn analyze(
     if perm_params.is_empty() {
         return FunctionReport::default();
     }
-    let state_map = run(func, param_types.len(), None);
+    let (state_map, _) = run(func, param_types.len(), None);
     let asserted = asserted_union(&state_map);
     let unpacked = unpacked_union(&state_map);
     build_report(perm_params, &asserted, perm_table, &unpacked)
@@ -578,7 +638,7 @@ fn perm_object_formals(
 }
 
 /// Run the forward provenance analysis over `func`, returning the per-block
-/// state map.
+/// state map and whether `func` itself never returns normally.
 ///
 /// `num_params` seeds each formal's local with whole-object provenance.
 /// `summaries`, when present, enables interprocedural propagation.
@@ -586,8 +646,13 @@ fn run(
     func: &Function,
     num_params: usize,
     summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
-) -> crate::dataflow::analysis::StateMap<PermCheckState> {
-    let aborts_always = compute_aborts_always(func);
+) -> (crate::dataflow::analysis::StateMap<PermCheckState>, bool) {
+    let aborts_always = compute_aborts_always(func, summaries);
+    // The function diverges iff its entry block is an abort sink.
+    let diverges = aborts_always
+        .get(&func.entry_label)
+        .copied()
+        .unwrap_or(false);
 
     // Initial state: every formal's local aliases the whole formal value.
     let mut initial = PermCheckState::default();
@@ -599,7 +664,7 @@ fn run(
         aborts_always,
         summaries,
     };
-    transfer.analyze(initial, func)
+    (transfer.analyze(initial, func), diverges)
 }
 
 /// May-semantics union of the `asserted` provenance set over all program points.
@@ -628,13 +693,14 @@ fn unpacked_union(
 }
 
 /// Compute the [`PermSummary`] for a function: which parameter selectors reach
-/// an abort, and the provenance of each return position.
+/// an abort, the provenance of each return position, and whether the function
+/// ever returns.
 fn compute_summary(
     func: &Function,
     num_params: usize,
     summaries: Option<&BTreeMap<FunctionId, PermSummary>>,
 ) -> PermSummary {
-    let state_map = run(func, num_params, summaries);
+    let (state_map, diverges) = run(func, num_params, summaries);
 
     let asserted = asserted_union(&state_map);
     let mut param_asserts: BTreeMap<usize, BTreeSet<Sel>> = BTreeMap::new();
@@ -664,6 +730,7 @@ fn compute_summary(
     PermSummary {
         param_asserts,
         returns,
+        diverges,
     }
 }
 
@@ -888,7 +955,7 @@ pub fn analyze_entrypoints(
         let Some(func) = find_stackless_function(bytecode, &func_id) else {
             continue;
         };
-        let state_map = run(func, param_types.len(), Some(&summaries));
+        let (state_map, _) = run(func, param_types.len(), Some(&summaries));
         let asserted = asserted_union(&state_map);
         let unpacked = unpacked_union(&state_map);
         reports.insert(
