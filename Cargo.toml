@@ -38,6 +38,7 @@ sui-framework = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd
 
 # Move infrastructure
 move-binary-format = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
+move-bytecode-verifier = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
 move-bytecode-utils = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
 move-core-types = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
 move-compiler = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
@@ -49,6 +50,7 @@ move-command-line-common = { git = "https://github.com/MystenLabs/sui.git", rev 
 move-model-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
 move-stackless-bytecode-2 = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
 move-decompiler = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
+move-ir-to-bytecode = { git = "https://github.com/MystenLabs/sui.git", rev = "1a48bedd78292113431bb05f8ef40eda9d3b5107" }
 
 # Graph
 petgraph = "0.5.1"
