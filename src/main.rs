@@ -1,10 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use move_binary_format::CompiledModule;
 use move_core_types::account_address::AccountAddress;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
 use sui_bytecode_analysis::{
@@ -28,6 +29,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Convert Move bytecode modules to parser-validated Move IR
+    MvToMvir {
+        /// Input .mv files or directories containing them
+        #[arg(required = true, num_args = 1..)]
+        input: Vec<PathBuf>,
+
+        /// Output file for one input, or output directory for multiple inputs
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Convert and parse-check inputs without writing output
+        #[arg(long)]
+        check: bool,
+    },
+
     /// Generate stub source files from bytecode
     GenerateStubs {
         /// Input .mv files or directories containing them
@@ -128,6 +144,117 @@ enum Commands {
         #[arg(long)]
         max_results: Option<usize>,
     },
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "unknown panic".to_owned())
+}
+
+fn discover_mv_inputs(inputs: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut files = Vec::new();
+    for input in inputs {
+        if input.is_file() {
+            if input.extension().is_some_and(|ext| ext == "mv") {
+                let name = input
+                    .file_name()
+                    .map(PathBuf::from)
+                    .context("input file has no name")?;
+                files.push((input.clone(), name));
+            } else {
+                anyhow::bail!("input is not a .mv file: {}", input.display());
+            }
+        } else if input.is_dir() {
+            for entry in walkdir::WalkDir::new(input)
+                .follow_links(true)
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_file())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "mv"))
+            {
+                let relative = entry
+                    .path()
+                    .strip_prefix(input)
+                    .context("failed to compute input-relative output path")?;
+                files.push((entry.path().to_path_buf(), relative.to_path_buf()));
+            }
+        } else {
+            anyhow::bail!("input does not exist: {}", input.display());
+        }
+    }
+    files.sort();
+    files.dedup_by(|a, b| a.0 == b.0);
+    if files.is_empty() {
+        anyhow::bail!("no .mv files found");
+    }
+    Ok(files)
+}
+
+fn run_mv_to_mvir(inputs: Vec<PathBuf>, output: Option<PathBuf>, check: bool) -> Result<()> {
+    let files = discover_mv_inputs(&inputs)?;
+    if !check && files.len() > 1 && output.is_none() {
+        anyhow::bail!("--output <DIRECTORY> is required for multiple input modules");
+    }
+
+    let mut converted = 0usize;
+    let mut failures = Vec::new();
+    for (path, relative) in &files {
+        let result = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            sui_bytecode_analysis::mv_to_mvir::convert_bytes(
+                &bytes,
+                &sui_bytecode_analysis::mv_to_mvir::ConvertOptions::default(),
+            )
+        }))
+        .map_err(|payload| anyhow::anyhow!("conversion panicked: {}", panic_message(payload)))
+        .and_then(|result| result);
+
+        match result {
+            Ok(rendered) => {
+                converted += 1;
+                if check {
+                    continue;
+                }
+                match &output {
+                    None => print!("{rendered}"),
+                    Some(output) if files.len() == 1 && output.extension().is_some() => {
+                        if let Some(parent) = output.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(output, rendered)?;
+                    }
+                    Some(output) => {
+                        let mut destination = output.join(relative);
+                        destination.set_extension("mvir");
+                        if let Some(parent) = destination.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(destination, rendered)?;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("FAILED {}: {error:#}", path.display());
+                failures.push((path.clone(), error));
+            }
+        }
+    }
+
+    eprintln!(
+        "Move IR conversion: {} succeeded, {} failed, {} total",
+        converted,
+        failures.len(),
+        files.len()
+    );
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} module(s) failed conversion", failures.len())
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -660,6 +787,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::MvToMvir {
+            input,
+            output,
+            check,
+        } => run_mv_to_mvir(input, output, check),
         Commands::GenerateStubs {
             input,
             output,

@@ -31,6 +31,7 @@ pub mod dataflow;
 pub mod dependency;
 pub mod display;
 pub mod entrypoints;
+pub mod mv_to_mvir;
 pub mod native_models;
 pub mod object_metadata;
 pub mod package_diff;

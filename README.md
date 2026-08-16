@@ -87,13 +87,28 @@ The analysis is **interprocedural**: it tracks the provenance of each value back
 
 | Binary | Description |
 |---|---|
-| `sui-bytecode-analysis` | Main CLI: stub generation, testing, package analysis |
+| `sui-bytecode-analysis` | Main CLI: Move IR conversion, stub generation, testing, package analysis |
 | `validate-corpus` | Run analyses over many packages; check for crashes and regressions |
 | `check-deps` | Report whether a corpus is dependency-closed |
 
 ---
 
 ## `sui-bytecode-analysis`
+
+### `mv-to-mvir`
+
+Convert verified Move bytecode into deterministic, parser-validated Move IR:
+
+```
+sui-bytecode-analysis mv-to-mvir <INPUT>... \
+    [--output <PATH>] \
+    [--check]
+```
+
+Inputs may be `.mv` files or directories searched recursively. A single result is printed to
+stdout when `--output` is omitted. Multiple inputs require an output directory unless `--check` is
+used. Check mode performs conversion and production-parser validation without writing files, which
+makes it suitable for corpus crash checks.
 
 ### `generate-stubs`
 
