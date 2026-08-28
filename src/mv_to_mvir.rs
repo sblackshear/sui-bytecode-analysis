@@ -9,6 +9,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use move_binary_format::{
     CompiledModule,
+    binary_config::BinaryConfig,
     file_format::{Ability, AbilitySet, StructFieldInformation, Visibility},
     normalized as n,
 };
@@ -40,8 +41,13 @@ impl Default for ConvertOptions {
 }
 
 /// Convert one serialized `.mv` module into parser-validated Move IR text.
+///
+/// Accepts both the normal magic (`0xA11CEB0B`) and the "unpublishable" magic (`0xDEADC0DE`) that
+/// `sui move build --test` stamps onto test-mode modules: those are still well-formed bytecode and
+/// are useful to analyze even though they can never be published on chain.
 pub fn convert_bytes(bytes: &[u8], options: &ConvertOptions) -> Result<String> {
-    let module = CompiledModule::deserialize_with_defaults(bytes)
+    let config = BinaryConfig::new_unpublishable();
+    let module = CompiledModule::deserialize_with_config(bytes, &config)
         .context("failed to deserialize Move bytecode module")?;
     convert_module(&module, options)
 }
@@ -936,7 +942,9 @@ fn type_layout<S>(ty: &n::Type<S>) -> Result<MoveTypeLayout> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use move_binary_format::file_format::{basic_test_module, basic_test_module_with_enum};
+    use move_binary_format::file_format::{
+        basic_test_module, basic_test_module_with_enum, basic_unpublishable_test_module,
+    };
 
     #[test]
     fn converts_verified_struct_and_function_module() {
@@ -944,6 +952,28 @@ mod tests {
         assert!(output.contains("struct Bar"));
         assert!(output.contains("foo()"));
         assert!(output.contains("label L0:"));
+    }
+
+    /// `sui move build --test` emits modules with the unpublishable magic (0xDEADC0DE); they must
+    /// deserialize and convert just like ordinary published bytecode.
+    #[test]
+    fn converts_unpublishable_test_mode_bytecode() {
+        let module = basic_unpublishable_test_module();
+        let mut bytes = Vec::new();
+        module
+            .serialize_with_version(module.version, &mut bytes)
+            .unwrap();
+        assert_eq!(
+            &bytes[..4],
+            &[0xDE, 0xAD, 0xC0, 0xDE],
+            "expected the unpublishable magic in the serialized module"
+        );
+        // Sanity check that the default (publishable-only) config is what used to reject these.
+        assert!(CompiledModule::deserialize_with_defaults(&bytes).is_err());
+
+        let output = convert_bytes(&bytes, &ConvertOptions::default()).unwrap();
+        assert!(output.contains("struct Bar"));
+        assert!(output.contains("foo()"));
     }
 
     #[test]
